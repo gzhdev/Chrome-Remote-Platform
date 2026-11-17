@@ -1,0 +1,14 @@
+[project]
+name = "rbp-poc"
+version = "0.1.0"
+description = "PoC validation scripts and relay for Remote Browser Pool (RBP) V1"
+requires-python = ">=3.11"
+dependencies = [
+    "browser-use==1.0.6",
+    "cryptography>=44.0.0",
+    "fastapi>=0.115.0",
+    "httpx>=0.28.0",
+    "psutil>=6.1.0",
+    "uvicorn[standard]>=0.34.0",
+    "websockets>=14.0",
+]

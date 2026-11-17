@@ -1,0 +1,7 @@
+.venv/
+.cft/
+.runtime/
+certs/
+__pycache__/
+*.log
+!reports/assets/*.png

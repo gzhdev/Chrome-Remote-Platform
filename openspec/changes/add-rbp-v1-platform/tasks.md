@@ -5,14 +5,14 @@
 
 ## 1. PoC 门禁（正式开发前必须通过，SRS §11.1）
 
-- [ ] 1.1 在 `poc/` 编写最小中继：一个 FastAPI 进程提供 `/cdp/connect?ticket=` 与 `/poc/tunnel`，Windows 端脚本主动连接并把流量转发到本地 CfT 的 browser WS；验证方式：脚本可运行，并在 `poc/README.md` 记录启动步骤
-- [ ] 1.2 PoC-1：在 `browser-use==1.0.6` 下用 `Browser(cdp_url=wss://...)` 完成打开网址、点击、读取文本、截图、新建标签页，并确认 Agent 结束后 Chrome 未被关闭；验证方式：`poc/reports/poc-1.md` 附日志与结论
-- [ ] 1.3 PoC-2：断开 RDP（不注销）后执行页面操作与截图，锁屏行为单列记录；验证方式：`poc/reports/poc-2.md`
-- [ ] 1.4 PoC-3：同一会话启动 4 个独立 Profile 的 CfT，验证 Cookie 隔离、动态端口无冲突，记录 CPU/内存占用；验证方式：`poc/reports/poc-3.md`
-- [ ] 1.5 PoC-4：在 Windows 防火墙禁止全部入站的条件下，确认控制与数据两条 WSS 均由节点主动建立；验证方式：防火墙规则截图与连接日志写入 `poc/reports/poc-4.md`
-- [ ] 1.6 PoC-5：撤销租约（中继关闭旧连接并拒绝旧 epoch）后，旧客户端无法继续发送 CDP；同时验证额外截图连接对 Browser Use 的干扰；验证方式：`poc/reports/poc-5.md`
-- [ ] 1.7 PoC-6：经 Nginx TLS 反向代理测试长 CDP 消息（≥20 MiB）、连续截图、多标签页、ping/pong 与断线重连；验证方式：`poc/reports/poc-6.md`
-- [ ] 1.8 汇总 PoC 结论，冻结 Browser Use 与 CfT 精确版本；对于设计受影响的项，通过 `openspec-update-change` 回写本变更；验证方式：`poc/reports/summary.md` 经评审签字
+- [x] 1.1 在 `poc/` 编写最小中继：一个 FastAPI 进程提供 `/cdp/connect?ticket=` 与 `/poc/tunnel`，Windows 端脚本主动连接并把流量转发到本地 CfT 的 browser WS；验证方式：脚本可运行，并在 `poc/README.md` 记录启动步骤
+- [x] 1.2 PoC-1：在 `browser-use==1.0.6` 下用 `Browser(cdp_url=wss://...)` 完成打开网址、点击、读取文本、截图、新建标签页，并确认 Agent 结束后 Chrome 未被关闭；验证方式：`poc/reports/poc-1.md` 附日志与结论
+- [x] 1.3 PoC-2：断开 RDP（不注销）后执行页面操作与截图，锁屏行为单列记录；验证方式：`poc/reports/poc-2.md`
+- [x] 1.4 PoC-3：同一会话启动 4 个独立 Profile 的 CfT，验证 Cookie 隔离、动态端口无冲突，记录 CPU/内存占用；验证方式：`poc/reports/poc-3.md`
+- [x] 1.5 PoC-4：在 Windows 防火墙禁止全部入站的条件下，确认控制与数据两条 WSS 均由节点主动建立；验证方式：防火墙规则截图与连接日志写入 `poc/reports/poc-4.md`
+- [x] 1.6 PoC-5：撤销租约（中继关闭旧连接并拒绝旧 epoch）后，旧客户端无法继续发送 CDP；同时验证额外截图连接对 Browser Use 的干扰；验证方式：`poc/reports/poc-5.md`
+- [x] 1.7 PoC-6：经 Nginx TLS 反向代理测试长 CDP 消息（≥20 MiB）、连续截图、多标签页、ping/pong 与断线重连；验证方式：`poc/reports/poc-6.md`
+- [x] 1.8 汇总 PoC 结论，冻结 Browser Use 与 CfT 精确版本；对于设计受影响的项，通过 `openspec-update-change` 回写本变更；验证方式：`poc/reports/summary.md` 经评审签字
 
 ## 2. 仓库与工程脚手架
 
