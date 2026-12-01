@@ -1,0 +1,15 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "rbp-protocol"
+version = "0.1.0"
+description = "Shared Pydantic v2 protocol schemas, error codes, and state machines for RBP"
+requires-python = ">=3.11"
+dependencies = [
+    "pydantic>=2.10.0",
+]
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/rbp_protocol"]

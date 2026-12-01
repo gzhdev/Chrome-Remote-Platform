@@ -2,7 +2,12 @@
 <project version="4">
   <component name="ProjectModuleManager">
     <modules>
-      <module fileurl="file://$PROJECT_DIR$/.idea/chrome-remote-platform.iml" filepath="$PROJECT_DIR$/.idea/chrome-remote-platform.iml" />
+      <module fileurl="file://$PROJECT_DIR$/.idea/chrome-remote-platform-workspace.iml" filepath="$PROJECT_DIR$/.idea/chrome-remote-platform-workspace.iml" />
+      <module fileurl="file://$PROJECT_DIR$/.idea/rbp-control-server.iml" filepath="$PROJECT_DIR$/.idea/rbp-control-server.iml" />
+      <module fileurl="file://$PROJECT_DIR$/.idea/rbp-poc.iml" filepath="$PROJECT_DIR$/.idea/rbp-poc.iml" />
+      <module fileurl="file://$PROJECT_DIR$/.idea/rbp-protocol.iml" filepath="$PROJECT_DIR$/.idea/rbp-protocol.iml" />
+      <module fileurl="file://$PROJECT_DIR$/.idea/rbp-sdk.iml" filepath="$PROJECT_DIR$/.idea/rbp-sdk.iml" />
+      <module fileurl="file://$PROJECT_DIR$/.idea/rbp-windows-worker.iml" filepath="$PROJECT_DIR$/.idea/rbp-windows-worker.iml" />
     </modules>
   </component>
 </project>

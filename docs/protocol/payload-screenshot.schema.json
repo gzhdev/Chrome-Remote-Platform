@@ -1,0 +1,76 @@
+{
+  "properties": {
+    "capture_id": {
+      "title": "Capture Id",
+      "type": "string"
+    },
+    "full_page": {
+      "default": false,
+      "title": "Full Page",
+      "type": "boolean"
+    },
+    "instance_generation": {
+      "anyOf": [
+        {
+          "minimum": 1,
+          "type": "integer"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Instance Generation"
+    },
+    "instance_id": {
+      "title": "Instance Id",
+      "type": "string"
+    },
+    "lease_epoch": {
+      "anyOf": [
+        {
+          "minimum": 1,
+          "type": "integer"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Lease Epoch"
+    },
+    "max_height_px": {
+      "default": 16384,
+      "minimum": 1,
+      "title": "Max Height Px",
+      "type": "integer"
+    },
+    "target_id": {
+      "title": "Target Id",
+      "type": "string"
+    },
+    "timeout_seconds": {
+      "default": 10,
+      "minimum": 1,
+      "title": "Timeout Seconds",
+      "type": "integer"
+    },
+    "upload_token": {
+      "title": "Upload Token",
+      "type": "string"
+    },
+    "upload_url": {
+      "title": "Upload Url",
+      "type": "string"
+    }
+  },
+  "required": [
+    "capture_id",
+    "instance_id",
+    "target_id",
+    "upload_token",
+    "upload_url"
+  ],
+  "title": "ScreenshotPayload",
+  "type": "object"
+}

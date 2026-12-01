@@ -1,0 +1,16 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "rbp-sdk"
+version = "0.1.0"
+description = "RBP Python Client SDK (sync & async)"
+requires-python = ">=3.11"
+dependencies = [
+    "httpx>=0.28.0",
+    "rbp-protocol",
+]
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/rbp_sdk"]

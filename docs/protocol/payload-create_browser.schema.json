@@ -1,0 +1,38 @@
+{
+  "$defs": {
+    "ProfileMode": {
+      "enum": [
+        "persistent",
+        "ephemeral"
+      ],
+      "title": "ProfileMode",
+      "type": "string"
+    }
+  },
+  "properties": {
+    "instance_id": {
+      "title": "Instance Id",
+      "type": "string"
+    },
+    "lease_epoch": {
+      "default": 0,
+      "minimum": 0,
+      "title": "Lease Epoch",
+      "type": "integer"
+    },
+    "profile_id": {
+      "title": "Profile Id",
+      "type": "string"
+    },
+    "profile_mode": {
+      "$ref": "#/$defs/ProfileMode"
+    }
+  },
+  "required": [
+    "instance_id",
+    "profile_id",
+    "profile_mode"
+  ],
+  "title": "CreateBrowserPayload",
+  "type": "object"
+}

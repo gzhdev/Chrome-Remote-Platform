@@ -1,8 +1,71 @@
 [project]
-name = "chrome-remote-platform"
+name = "chrome-remote-platform-workspace"
 version = "0.1.0"
-requires-python = ">=3.13"
-dependencies = [
-    "fastapi>=0.163.1",
-    "uvicorn>=0.54.0",
+description = "Remote Browser Pool (RBP) V1 workspace"
+requires-python = ">=3.11"
+dependencies = []
+
+[tool.uv.workspace]
+members = [
+    "packages/*",
+    "services/*",
+]
+
+[tool.uv.sources]
+rbp-protocol = { workspace = true }
+rbp-sdk = { workspace = true }
+
+[dependency-groups]
+dev = [
+    "hypothesis>=6.120.0",
+    "mypy>=1.14.0",
+    "pre-commit>=4.0.0",
+    "pytest>=8.3.0",
+    "pytest-asyncio>=0.25.0",
+    "respx>=0.22.0",
+    "ruff>=0.9.0",
+]
+compat = [
+    "browser-use==1.0.6",
+    "playwright==1.52.0",
+]
+
+[tool.ruff]
+target-version = "py311"
+line-length = 110
+exclude = ["poc", "web", ".venv", ".git", "openspec", "reference"]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B", "ASYNC"]
+ignore = ["B008"]
+
+[tool.ruff.lint.per-file-ignores]
+"services/control-server/alembic/versions/*.py" = ["E501", "I001", "UP"]
+
+[tool.mypy]
+python_version = "3.13"
+files = [
+    "packages/rbp-protocol/src",
+    "packages/rbp-sdk/src",
+]
+warn_return_any = true
+warn_unused_configs = true
+disallow_untyped_defs = true
+disallow_incomplete_defs = true
+check_untyped_defs = true
+no_implicit_optional = true
+strict_equality = true
+plugins = ["pydantic.mypy"]
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+testpaths = [
+    "packages",
+    "services",
+    "tests",
+]
+markers = [
+    "integration: requires PostgreSQL or external services",
+    "windows: Windows-specific worker tests",
 ]

@@ -1,0 +1,48 @@
+# Example Traefik v3 dynamic configuration for RBP V1
+http:
+  routers:
+    rbp-internal-block:
+      rule: "PathPrefix(`/internal/`)"
+      priority: 100
+      service: rbp-deny
+    rbp-api:
+      rule: "PathPrefix(`/api/`)"
+      priority: 50
+      service: rbp-api-svc
+      tls: {}
+    rbp-hub-ws:
+      rule: "PathPrefix(`/ws/`) || PathPrefix(`/cdp/`)"
+      priority: 50
+      service: rbp-hub-svc
+      tls: {}
+    rbp-console:
+      rule: "PathPrefix(`/console/`)"
+      priority: 40
+      service: rbp-console-svc
+      tls: {}
+
+  services:
+    rbp-api-svc:
+      loadBalancer:
+        servers:
+          - url: "http://rbp-api:8000"
+    rbp-hub-svc:
+      loadBalancer:
+        servers:
+          - url: "http://rbp-hub:8001"
+        responseForwarding:
+          flushInterval: "100ms"
+    rbp-console-svc:
+      loadBalancer:
+        servers:
+          - url: "http://rbp-console:8080"
+    rbp-deny:
+      loadBalancer:
+        servers: []
+
+  serversTransports:
+    rbp-ws-transport:
+      forwardingTimeouts:
+        dialTimeout: "5s"
+        responseHeaderTimeout: "3600s"
+        idleConnTimeout: "3600s"

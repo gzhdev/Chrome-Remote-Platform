@@ -1,0 +1,103 @@
+{
+  "$defs": {
+    "ErrorCode": {
+      "description": "Stable error codes across REST API, control protocol, and SDK.",
+      "enum": [
+        "UNAUTHENTICATED",
+        "FORBIDDEN",
+        "PROFILE_NOT_FOUND",
+        "NOT_FOUND",
+        "VALIDATION_FAILED",
+        "PROFILE_IN_USE",
+        "LEASE_CONFLICT",
+        "LEASE_EXPIRED",
+        "NODE_CAPACITY_REACHED",
+        "INVALID_STATE_TRANSITION",
+        "STALE_EPOCH",
+        "IDEMPOTENCY_KEY_REUSED",
+        "QUOTA_EXCEEDED",
+        "RATE_LIMITED",
+        "RESOURCE_EXHAUSTED",
+        "NODE_OFFLINE",
+        "CDP_UNHEALTHY",
+        "CHROME_START_TIMEOUT",
+        "TUNNEL_TIMEOUT",
+        "CAPTURE_TIMEOUT",
+        "INTERNAL",
+        "PROTOCOL_INVALID",
+        "UNKNOWN_TYPE",
+        "HANDSHAKE_INCOMPLETE",
+        "DEADLINE_EXCEEDED",
+        "PROTOCOL_VERSION_UNSUPPORTED",
+        "MESSAGE_TOO_LARGE"
+      ],
+      "title": "ErrorCode",
+      "type": "string"
+    },
+    "MessageType": {
+      "enum": [
+        "NODE_HELLO",
+        "NODE_WELCOME",
+        "NODE_SNAPSHOT",
+        "SNAPSHOT_ACK",
+        "HEARTBEAT",
+        "HEARTBEAT_ACK",
+        "CREATE_BROWSER",
+        "STOP_BROWSER",
+        "GET_BROWSER",
+        "OPEN_TUNNEL",
+        "CLOSE_TUNNEL",
+        "SCREENSHOT",
+        "ROTATE_CREDENTIAL",
+        "INSTANCE_EVENT",
+        "COMMAND_RESULT",
+        "ERROR"
+      ],
+      "title": "MessageType",
+      "type": "string"
+    }
+  },
+  "properties": {
+    "command_type": {
+      "$ref": "#/$defs/MessageType"
+    },
+    "data": {
+      "additionalProperties": true,
+      "title": "Data",
+      "type": "object"
+    },
+    "error_code": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/ErrorCode"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null
+    },
+    "error_message": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Error Message"
+    },
+    "ok": {
+      "title": "Ok",
+      "type": "boolean"
+    }
+  },
+  "required": [
+    "ok",
+    "command_type"
+  ],
+  "title": "CommandResultPayload",
+  "type": "object"
+}

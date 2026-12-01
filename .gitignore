@@ -243,3 +243,9 @@ cython_debug/
 
 /.agents/
 /.claude/
+.ruff_cache/
+node_modules/
+web/*/dist/
+deploy/certs/
+*.tsbuildinfo
+

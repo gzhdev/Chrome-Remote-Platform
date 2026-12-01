@@ -1,0 +1,121 @@
+name: rbp-central
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-rbp}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-rbp_change_me}
+      POSTGRES_DB: ${POSTGRES_DB:-rbp}
+    volumes:
+      - pg_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-rbp} -d ${POSTGRES_DB:-rbp}"]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+    networks:
+      - rbp_internal
+
+  migrate:
+    build:
+      context: ..
+      dockerfile: services/control-server/Dockerfile
+    image: rbp-control-server:local
+    command: ["alembic", "-c", "/app/services/control-server/alembic.ini", "upgrade", "head"]
+    environment:
+      RBP_DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER:-rbp}:${POSTGRES_PASSWORD:-rbp_change_me}@postgres:5432/${POSTGRES_DB:-rbp}
+    depends_on:
+      postgres:
+        condition: service_healthy
+    restart: "no"
+    networks:
+      - rbp_internal
+
+  rbp-api:
+    build:
+      context: ..
+      dockerfile: services/control-server/Dockerfile
+    image: rbp-control-server:local
+    command: ["rbp-api", "--host", "0.0.0.0", "--port", "8000"]
+    restart: unless-stopped
+    environment:
+      RBP_DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER:-rbp}:${POSTGRES_PASSWORD:-rbp_change_me}@postgres:5432/${POSTGRES_DB:-rbp}
+      RBP_SERVICE__ENVIRONMENT: ${RBP_ENVIRONMENT:-production}
+      RBP_SERVICE__PUBLIC_BASE_URL: ${RBP_PUBLIC_BASE_URL:-https://localhost:8443}
+      RBP_INTERNAL__HUB_BASE_URL: http://rbp-hub:8001
+      RBP_INTERNAL__RPC_TOKEN: ${RBP_INTERNAL_RPC_TOKEN:-change-me-internal-rpc-token}
+      RBP_AUTH__SERVER_PEPPER: ${RBP_SERVER_PEPPER:-change-me-server-pepper}
+      RBP_AUTH__METRICS_SCRAPE_TOKEN: ${RBP_METRICS_SCRAPE_TOKEN:-change-me-metrics-token}
+      RBP_CAPTURE__STORAGE_DIR: /var/lib/rbp/captures
+    volumes:
+      - captures_data:/var/lib/rbp/captures
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/readyz', timeout=2)"]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+    networks:
+      - rbp_internal
+      - rbp_proxy
+
+  rbp-hub:
+    image: rbp-control-server:local
+    command: ["rbp-hub", "--host", "0.0.0.0", "--port", "8001"]
+    restart: unless-stopped
+    environment:
+      RBP_DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER:-rbp}:${POSTGRES_PASSWORD:-rbp_change_me}@postgres:5432/${POSTGRES_DB:-rbp}
+      RBP_SERVICE__ENVIRONMENT: ${RBP_ENVIRONMENT:-production}
+      RBP_SERVICE__PUBLIC_BASE_URL: ${RBP_PUBLIC_BASE_URL:-https://localhost:8443}
+      RBP_INTERNAL__HUB_BASE_URL: http://rbp-hub:8001
+      RBP_INTERNAL__RPC_TOKEN: ${RBP_INTERNAL_RPC_TOKEN:-change-me-internal-rpc-token}
+      RBP_AUTH__SERVER_PEPPER: ${RBP_SERVER_PEPPER:-change-me-server-pepper}
+      RBP_AUTH__METRICS_SCRAPE_TOKEN: ${RBP_METRICS_SCRAPE_TOKEN:-change-me-metrics-token}
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8001/readyz', timeout=2)"]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+    networks:
+      - rbp_internal
+      - rbp_proxy
+
+  nginx:
+    image: ${RBP_NGINX_IMAGE:-nginx:1.27-alpine}
+    restart: unless-stopped
+    ports:
+      - "${RBP_HTTP_PORT:-8080}:80"
+      - "${RBP_HTTPS_PORT:-8443}:443"
+    volumes:
+      - ./nginx/rbp.conf:/etc/nginx/conf.d/default.conf:ro
+      - ${RBP_CERTS_DIR:-./certs}:/etc/nginx/certs:ro
+      - ../web/admin-console/dist:/usr/share/nginx/html/console:ro
+    depends_on:
+      rbp-api:
+        condition: service_healthy
+      rbp-hub:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "wget --no-check-certificate -qO- https://127.0.0.1/console/ >/dev/null || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+    networks:
+      - rbp_proxy
+
+volumes:
+  pg_data:
+  captures_data:
+
+networks:
+  rbp_internal:
+    internal: true
+  rbp_proxy:
+    driver: bridge

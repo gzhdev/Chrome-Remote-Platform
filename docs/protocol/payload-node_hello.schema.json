@@ -1,0 +1,61 @@
+{
+  "properties": {
+    "chrome_version": {
+      "title": "Chrome Version",
+      "type": "string"
+    },
+    "cpu_cores": {
+      "minimum": 1,
+      "title": "Cpu Cores",
+      "type": "integer"
+    },
+    "interactive_session": {
+      "title": "Interactive Session",
+      "type": "boolean"
+    },
+    "max_instances": {
+      "minimum": 1,
+      "title": "Max Instances",
+      "type": "integer"
+    },
+    "os_version": {
+      "title": "Os Version",
+      "type": "string"
+    },
+    "protocol_version": {
+      "default": "1.0",
+      "title": "Protocol Version",
+      "type": "string"
+    },
+    "total_memory_mb": {
+      "minimum": 1,
+      "title": "Total Memory Mb",
+      "type": "integer"
+    },
+    "windows_session_id": {
+      "title": "Windows Session Id",
+      "type": "integer"
+    },
+    "windows_username": {
+      "title": "Windows Username",
+      "type": "string"
+    },
+    "worker_version": {
+      "title": "Worker Version",
+      "type": "string"
+    }
+  },
+  "required": [
+    "worker_version",
+    "os_version",
+    "windows_session_id",
+    "windows_username",
+    "interactive_session",
+    "chrome_version",
+    "max_instances",
+    "cpu_cores",
+    "total_memory_mb"
+  ],
+  "title": "NodeHelloPayload",
+  "type": "object"
+}

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import argparse
 import json
 import urllib.request
 import zipfile
@@ -11,21 +12,38 @@ CFT_JSON_URL = (
     "https://googlechromelabs.github.io/chrome-for-testing/"
     "last-known-good-versions-with-downloads.json"
 )
+PINNED_CFT_VERSION = "157.0.8103.78"
 
 
-def main() -> None:
+def _resolve_url(version_arg: str | None) -> tuple[str, str]:
+    if version_arg:
+        return (
+            version_arg,
+            f"https://storage.googleapis.com/chrome-for-testing-public/{version_arg}/win64/chrome-win64.zip",
+        )
+    with urllib.request.urlopen(CFT_JSON_URL, timeout=30) as resp:
+        data = json.loads(resp.read().decode("utf-8"))
+    stable = data["channels"]["Stable"]
+    version = str(stable["version"])
+    downloads = stable["downloads"]["chrome"]
+    win64 = next(item for item in downloads if item["platform"] == "win64")
+    return version, str(win64["url"])
+
+
+def main(argv: list[str] | None = None) -> None:
+    parser = argparse.ArgumentParser(description="Download and extract Chrome for Testing (win64).")
+    parser.add_argument(
+        "--version",
+        default=None,
+        help=f"Optional pinned CfT version (e.g. {PINNED_CFT_VERSION}); defaults to current Stable.",
+    )
+    args = parser.parse_args(argv)
+
     poc_dir = Path(__file__).resolve().parent
     cft_root = poc_dir / ".cft"
     cft_root.mkdir(parents=True, exist_ok=True)
 
-    with urllib.request.urlopen(CFT_JSON_URL, timeout=30) as resp:
-        data = json.loads(resp.read().decode("utf-8"))
-
-    stable = data["channels"]["Stable"]
-    version = stable["version"]
-    downloads = stable["downloads"]["chrome"]
-    win64 = next(item for item in downloads if item["platform"] == "win64")
-    url = win64["url"]
+    version, url = _resolve_url(args.version)
 
     target_dir = cft_root / f"chrome-win64-{version}"
     chrome_exe = target_dir / "chrome-win64" / "chrome.exe"

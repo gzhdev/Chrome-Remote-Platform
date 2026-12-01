@@ -1,0 +1,49 @@
+{
+  "additionalProperties": true,
+  "description": "Open data tunnel payload; rejects any address/port/URL injection fields.",
+  "properties": {
+    "connection_epoch": {
+      "minimum": 1,
+      "title": "Connection Epoch",
+      "type": "integer"
+    },
+    "expires_at": {
+      "format": "date-time",
+      "title": "Expires At",
+      "type": "string"
+    },
+    "instance_generation": {
+      "minimum": 1,
+      "title": "Instance Generation",
+      "type": "integer"
+    },
+    "instance_id": {
+      "title": "Instance Id",
+      "type": "string"
+    },
+    "lease_epoch": {
+      "minimum": 1,
+      "title": "Lease Epoch",
+      "type": "integer"
+    },
+    "tunnel_id": {
+      "title": "Tunnel Id",
+      "type": "string"
+    },
+    "tunnel_nonce": {
+      "title": "Tunnel Nonce",
+      "type": "string"
+    }
+  },
+  "required": [
+    "tunnel_id",
+    "tunnel_nonce",
+    "instance_id",
+    "lease_epoch",
+    "instance_generation",
+    "connection_epoch",
+    "expires_at"
+  ],
+  "title": "OpenTunnelPayload",
+  "type": "object"
+}

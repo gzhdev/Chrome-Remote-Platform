@@ -1,0 +1,14 @@
+{
+  "properties": {
+    "server_time": {
+      "format": "date-time",
+      "title": "Server Time",
+      "type": "string"
+    }
+  },
+  "required": [
+    "server_time"
+  ],
+  "title": "HeartbeatAckPayload",
+  "type": "object"
+}

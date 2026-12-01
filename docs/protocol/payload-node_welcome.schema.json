@@ -1,0 +1,42 @@
+{
+  "properties": {
+    "assigned_node_id": {
+      "title": "Assigned Node Id",
+      "type": "string"
+    },
+    "connection_epoch": {
+      "minimum": 1,
+      "title": "Connection Epoch",
+      "type": "integer"
+    },
+    "heartbeat_interval_seconds": {
+      "default": 10,
+      "minimum": 1,
+      "title": "Heartbeat Interval Seconds",
+      "type": "integer"
+    },
+    "max_control_message_bytes": {
+      "default": 262144,
+      "title": "Max Control Message Bytes",
+      "type": "integer"
+    },
+    "offline_after_seconds": {
+      "default": 35,
+      "minimum": 5,
+      "title": "Offline After Seconds",
+      "type": "integer"
+    },
+    "server_time": {
+      "format": "date-time",
+      "title": "Server Time",
+      "type": "string"
+    }
+  },
+  "required": [
+    "assigned_node_id",
+    "connection_epoch",
+    "server_time"
+  ],
+  "title": "NodeWelcomePayload",
+  "type": "object"
+}

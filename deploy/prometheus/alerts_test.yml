@@ -1,0 +1,93 @@
+rule_files:
+  - alerts.yml
+
+evaluation_interval: 1m
+
+tests:
+  - interval: 1m
+    input_series:
+      - series: 'rbp_node_heartbeat_lag_seconds{node_id="win-1"}'
+        values: '60+0x5'
+      - series: 'rbp_node_control_reconnects_total{node_id="win-1"}'
+        values: '0 2 4 6 8'
+      - series: 'rbp_node_disk_free_percent{node_id="win-1"}'
+        values: '5+0x7'
+      - series: 'rbp_instances_by_state{state="UNHEALTHY"}'
+        values: '2+0x5'
+      - series: 'rbp_leases_by_state{state="REVOKING"}'
+        values: '1+0x4'
+      - series: 'rbp_acquisition_queue_length'
+        values: '15+0x5'
+      - series: 'rbp_tunnel_pair_failures_total{reason="TUNNEL_TIMEOUT"}'
+        values: '0+10x6'
+      - series: 'rbp_tunnel_pair_seconds_count'
+        values: '0+10x6'
+
+    alert_rule_test:
+      - eval_time: 2m
+        alertname: RbpNodeOffline
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+              node_id: win-1
+            exp_annotations:
+              summary: "RBP node win-1 offline (>1m)"
+              description: "Heartbeat lag exceeded 35s for over 1 minute on node win-1."
+
+      - eval_time: 5m
+        alertname: RbpNodeControlReconnectStorm
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              node_id: win-1
+            exp_annotations:
+              summary: "RBP node win-1 frequent control reconnects"
+              description: "Node win-1 reconnected >= 5 times in 10 minutes."
+
+      - eval_time: 6m
+        alertname: RbpNodeLowDisk
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              node_id: win-1
+            exp_annotations:
+              summary: "RBP node win-1 low free disk (<10%)"
+              description: "Free disk dropped below 10% on node win-1."
+
+      - eval_time: 4m
+        alertname: RbpInstancesUnhealthyTooLong
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              state: UNHEALTHY
+            exp_annotations:
+              summary: "RBP browser instances UNHEALTHY (>3m)"
+              description: "One or more browser instances stayed in UNHEALTHY state for over 3 minutes."
+
+      - eval_time: 3m
+        alertname: RbpLeasesRevokingTooLong
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+              state: REVOKING
+            exp_annotations:
+              summary: "RBP leases stuck in REVOKING (>2m)"
+              description: "Leases remain in REVOKING beyond fencing window for over 2 minutes."
+
+      - eval_time: 4m
+        alertname: RbpAcquisitionQueueWaitHigh
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+            exp_annotations:
+              summary: "RBP acquisition queue wait or depth high"
+              description: "Acquisition queue wait P95 > 30s or queue depth > 10."
+
+      - eval_time: 5m
+        alertname: RbpTunnelPairFailureRateHigh
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+            exp_annotations:
+              summary: "RBP CDP tunnel pair failure rate > 5%"
+              description: "CDP tunnel pairing failures exceeded 5% over the last 5 minutes."

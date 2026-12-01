@@ -1,0 +1,28 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "rbp-windows-worker"
+version = "0.1.0"
+description = "RBP Windows Browser Service Worker"
+requires-python = ">=3.13"
+dependencies = [
+    "fastapi>=0.115.0",
+    "httpx>=0.28.0",
+    "psutil>=6.1.0",
+    "pydantic-settings>=2.7.0",
+    "pywin32>=308; sys_platform == 'win32'",
+    "pyyaml>=6.0.2",
+    "rbp-protocol",
+    "structlog>=24.4.0",
+    "uvicorn[standard]>=0.34.0",
+    "watchfiles>=1.0.0",
+    "websockets>=14.0",
+]
+
+[project.scripts]
+rbp-worker = "rbp_worker.cli:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/rbp_worker"]

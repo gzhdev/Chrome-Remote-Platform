@@ -1,0 +1,36 @@
+{
+  "properties": {
+    "fence_epoch": {
+      "minimum": 0,
+      "title": "Fence Epoch",
+      "type": "integer"
+    },
+    "instance_id": {
+      "title": "Instance Id",
+      "type": "string"
+    },
+    "reason": {
+      "default": "lease_ended",
+      "title": "Reason",
+      "type": "string"
+    },
+    "tunnel_id": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Tunnel Id"
+    }
+  },
+  "required": [
+    "instance_id",
+    "fence_epoch"
+  ],
+  "title": "CloseTunnelPayload",
+  "type": "object"
+}

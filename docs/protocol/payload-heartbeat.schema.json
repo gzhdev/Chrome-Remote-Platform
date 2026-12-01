@@ -1,0 +1,64 @@
+{
+  "properties": {
+    "cpu_percent": {
+      "maximum": 100.0,
+      "minimum": 0.0,
+      "title": "Cpu Percent",
+      "type": "number"
+    },
+    "disk_free_mb": {
+      "minimum": 0,
+      "title": "Disk Free Mb",
+      "type": "integer"
+    },
+    "disk_free_percent": {
+      "default": 100.0,
+      "maximum": 100.0,
+      "minimum": 0.0,
+      "title": "Disk Free Percent",
+      "type": "number"
+    },
+    "instance_count": {
+      "minimum": 0,
+      "title": "Instance Count",
+      "type": "integer"
+    },
+    "instance_states": {
+      "additionalProperties": {
+        "type": "integer"
+      },
+      "title": "Instance States",
+      "type": "object"
+    },
+    "interactive_session": {
+      "default": true,
+      "title": "Interactive Session",
+      "type": "boolean"
+    },
+    "max_instances": {
+      "minimum": 1,
+      "title": "Max Instances",
+      "type": "integer"
+    },
+    "memory_available_mb": {
+      "minimum": 0,
+      "title": "Memory Available Mb",
+      "type": "integer"
+    },
+    "memory_used_mb": {
+      "minimum": 0,
+      "title": "Memory Used Mb",
+      "type": "integer"
+    }
+  },
+  "required": [
+    "cpu_percent",
+    "memory_used_mb",
+    "memory_available_mb",
+    "disk_free_mb",
+    "instance_count",
+    "max_instances"
+  ],
+  "title": "HeartbeatPayload",
+  "type": "object"
+}

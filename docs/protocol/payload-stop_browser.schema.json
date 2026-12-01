@@ -1,0 +1,36 @@
+{
+  "properties": {
+    "delete_profile_dir": {
+      "default": false,
+      "title": "Delete Profile Dir",
+      "type": "boolean"
+    },
+    "generation": {
+      "anyOf": [
+        {
+          "minimum": 1,
+          "type": "integer"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Generation"
+    },
+    "instance_id": {
+      "title": "Instance Id",
+      "type": "string"
+    },
+    "reason": {
+      "default": "requested",
+      "title": "Reason",
+      "type": "string"
+    }
+  },
+  "required": [
+    "instance_id"
+  ],
+  "title": "StopBrowserPayload",
+  "type": "object"
+}

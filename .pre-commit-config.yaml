@@ -1,0 +1,19 @@
+repos:
+  - repo: https://github.com/astral-sh/ruff-pre-commit
+    rev: v0.9.0
+    hooks:
+      - id: ruff
+        args: [--fix]
+      - id: ruff-format
+  - repo: local
+    hooks:
+      - id: mypy-packages
+        name: mypy (strict packages)
+        entry: uv run mypy packages/rbp-protocol/src packages/rbp-sdk/src
+        language: system
+        pass_filenames: false
+      - id: pytest-unit
+        name: pytest (unit)
+        entry: uv run pytest -m "not integration"
+        language: system
+        pass_filenames: false

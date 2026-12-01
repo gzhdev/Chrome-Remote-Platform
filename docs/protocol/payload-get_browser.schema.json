@@ -1,0 +1,18 @@
+{
+  "properties": {
+    "include_targets": {
+      "default": false,
+      "title": "Include Targets",
+      "type": "boolean"
+    },
+    "instance_id": {
+      "title": "Instance Id",
+      "type": "string"
+    }
+  },
+  "required": [
+    "instance_id"
+  ],
+  "title": "GetBrowserPayload",
+  "type": "object"
+}

@@ -1,0 +1,68 @@
+{
+  "$defs": {
+    "InstanceState": {
+      "enum": [
+        "CREATING",
+        "STARTING",
+        "READY",
+        "BUSY",
+        "UNHEALTHY",
+        "STOPPING",
+        "STOPPED",
+        "FAILED"
+      ],
+      "title": "InstanceState",
+      "type": "string"
+    }
+  },
+  "properties": {
+    "diagnostic_log_path": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Diagnostic Log Path"
+    },
+    "exit_code": {
+      "anyOf": [
+        {
+          "type": "integer"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Exit Code"
+    },
+    "generation": {
+      "minimum": 1,
+      "title": "Generation",
+      "type": "integer"
+    },
+    "instance_id": {
+      "title": "Instance Id",
+      "type": "string"
+    },
+    "reason": {
+      "title": "Reason",
+      "type": "string"
+    },
+    "state": {
+      "$ref": "#/$defs/InstanceState"
+    }
+  },
+  "required": [
+    "instance_id",
+    "generation",
+    "state",
+    "reason"
+  ],
+  "title": "InstanceEventPayload",
+  "type": "object"
+}

@@ -1,0 +1,72 @@
+groups:
+  - name: rbp-platform-alerts
+    rules:
+      - alert: RbpNodeOffline
+        expr: rbp_node_heartbeat_lag_seconds > 35
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: "RBP node {{ $labels.node_id }} offline (>1m)"
+          description: "Heartbeat lag exceeded 35s for over 1 minute on node {{ $labels.node_id }}."
+
+      - alert: RbpNodeControlReconnectStorm
+        expr: increase(rbp_node_control_reconnects_total[10m]) >= 5
+        for: 1m
+        labels:
+          severity: warning
+        annotations:
+          summary: "RBP node {{ $labels.node_id }} frequent control reconnects"
+          description: "Node {{ $labels.node_id }} reconnected >= 5 times in 10 minutes."
+
+      - alert: RbpNodeLowDisk
+        expr: rbp_node_disk_free_percent < 10
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "RBP node {{ $labels.node_id }} low free disk (<10%)"
+          description: "Free disk dropped below 10% on node {{ $labels.node_id }}."
+
+      - alert: RbpInstancesUnhealthyTooLong
+        expr: rbp_instances_by_state{state="UNHEALTHY"} > 0
+        for: 3m
+        labels:
+          severity: warning
+        annotations:
+          summary: "RBP browser instances UNHEALTHY (>3m)"
+          description: "One or more browser instances stayed in UNHEALTHY state for over 3 minutes."
+
+      - alert: RbpLeasesRevokingTooLong
+        expr: rbp_leases_by_state{state="REVOKING"} > 0
+        for: 2m
+        labels:
+          severity: critical
+        annotations:
+          summary: "RBP leases stuck in REVOKING (>2m)"
+          description: "Leases remain in REVOKING beyond fencing window for over 2 minutes."
+
+      - alert: RbpAcquisitionQueueWaitHigh
+        expr: |
+          (
+            histogram_quantile(0.95, sum(rate(rbp_acquisition_wait_seconds_bucket[5m])) by (le)) > 30
+          ) or (rbp_acquisition_queue_length > 10)
+        for: 3m
+        labels:
+          severity: warning
+        annotations:
+          summary: "RBP acquisition queue wait or depth high"
+          description: "Acquisition queue wait P95 > 30s or queue depth > 10."
+
+      - alert: RbpTunnelPairFailureRateHigh
+        expr: |
+          sum(rate(rbp_tunnel_pair_failures_total[5m]))
+            /
+          clamp_min(sum(rate(rbp_tunnel_pair_seconds_count[5m])) + sum(rate(rbp_tunnel_pair_failures_total[5m])), 0.001)
+          > 0.05
+        for: 2m
+        labels:
+          severity: critical
+        annotations:
+          summary: "RBP CDP tunnel pair failure rate > 5%"
+          description: "CDP tunnel pairing failures exceeded 5% over the last 5 minutes."

@@ -1,0 +1,58 @@
+{
+  "$defs": {
+    "ErrorCode": {
+      "description": "Stable error codes across REST API, control protocol, and SDK.",
+      "enum": [
+        "UNAUTHENTICATED",
+        "FORBIDDEN",
+        "PROFILE_NOT_FOUND",
+        "NOT_FOUND",
+        "VALIDATION_FAILED",
+        "PROFILE_IN_USE",
+        "LEASE_CONFLICT",
+        "LEASE_EXPIRED",
+        "NODE_CAPACITY_REACHED",
+        "INVALID_STATE_TRANSITION",
+        "STALE_EPOCH",
+        "IDEMPOTENCY_KEY_REUSED",
+        "QUOTA_EXCEEDED",
+        "RATE_LIMITED",
+        "RESOURCE_EXHAUSTED",
+        "NODE_OFFLINE",
+        "CDP_UNHEALTHY",
+        "CHROME_START_TIMEOUT",
+        "TUNNEL_TIMEOUT",
+        "CAPTURE_TIMEOUT",
+        "INTERNAL",
+        "PROTOCOL_INVALID",
+        "UNKNOWN_TYPE",
+        "HANDSHAKE_INCOMPLETE",
+        "DEADLINE_EXCEEDED",
+        "PROTOCOL_VERSION_UNSUPPORTED",
+        "MESSAGE_TOO_LARGE"
+      ],
+      "title": "ErrorCode",
+      "type": "string"
+    }
+  },
+  "properties": {
+    "code": {
+      "$ref": "#/$defs/ErrorCode"
+    },
+    "details": {
+      "additionalProperties": true,
+      "title": "Details",
+      "type": "object"
+    },
+    "message": {
+      "title": "Message",
+      "type": "string"
+    }
+  },
+  "required": [
+    "code",
+    "message"
+  ],
+  "title": "ErrorPayload",
+  "type": "object"
+}

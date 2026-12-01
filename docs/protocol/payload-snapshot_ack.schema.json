@@ -1,0 +1,26 @@
+{
+  "properties": {
+    "accepted": {
+      "default": true,
+      "title": "Accepted",
+      "type": "boolean"
+    },
+    "reconciled_generation_mismatch": {
+      "default": 0,
+      "title": "Reconciled Generation Mismatch",
+      "type": "integer"
+    },
+    "reconciled_missing": {
+      "default": 0,
+      "title": "Reconciled Missing",
+      "type": "integer"
+    },
+    "reconciled_orphans": {
+      "default": 0,
+      "title": "Reconciled Orphans",
+      "type": "integer"
+    }
+  },
+  "title": "SnapshotAckPayload",
+  "type": "object"
+}

@@ -1,0 +1,31 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "rbp-control-server"
+version = "0.1.0"
+description = "RBP Browser Control Server (rbp-api REST plane + rbp-hub WSS/Gateway plane)"
+requires-python = ">=3.13"
+dependencies = [
+    "alembic>=1.14.0",
+    "asyncpg>=0.30.0",
+    "fastapi>=0.115.0",
+    "httpx>=0.28.0",
+    "prometheus-client>=0.21.0",
+    "pydantic-settings>=2.7.0",
+    "pyyaml>=6.0.2",
+    "rbp-protocol",
+    "sqlalchemy[asyncio]>=2.0.36",
+    "structlog>=24.4.0",
+    "uvicorn[standard]>=0.34.0",
+    "websockets>=14.0",
+]
+
+[project.scripts]
+rbp-api = "rbp_control.api.cli:main"
+rbp-hub = "rbp_control.hub.cli:main"
+rbp-control = "rbp_control.cli:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/rbp_control"]

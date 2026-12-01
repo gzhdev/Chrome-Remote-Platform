@@ -1,0 +1,97 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main, dev]
+
+jobs:
+  lint-and-types:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+      - run: uv python install 3.13
+      - run: uv sync --all-packages --group compat
+      - run: uv run ruff check .
+      - run: uv run mypy packages/rbp-protocol/src packages/rbp-sdk/src
+
+  server-and-sdk-tests:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: rbp
+          POSTGRES_PASSWORD: rbp
+          POSTGRES_DB: rbp_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+    env:
+      RBP_DATABASE_URL: postgresql+asyncpg://rbp:rbp@127.0.0.1:5432/rbp_test
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+      - run: uv python install 3.13
+      - run: uv sync --all-packages --group compat
+      - run: uv run --directory services/control-server alembic upgrade head
+      - run: uv run pytest packages/rbp-protocol packages/rbp-sdk/tests/test_sdk.py -k "not _e2e_"
+      - run: uv run pytest services/control-server -k "not real_cft"
+      - run: uv run pytest services/windows-worker/tests/test_control_and_tunnel.py
+
+  windows-worker-and-e2e-tests:
+    runs-on: windows-latest
+    env:
+      RBP_DATABASE_URL: postgresql+asyncpg://rbp:rbp@127.0.0.1:5432/rbp_test
+      RBP_REQUIRE_REAL_BROWSER: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+      - name: Start PostgreSQL on Windows runner
+        shell: pwsh
+        run: |
+          choco install postgresql16 --params '/Password:postgres' -y --no-progress
+          $pgBin = (Get-ChildItem "C:\Program Files\PostgreSQL\*\bin\psql.exe" | Select-Object -First 1).Directory.FullName
+          $env:PGPASSWORD = "postgres"
+          & "$pgBin\psql.exe" -h 127.0.0.1 -U postgres -c "CREATE USER rbp WITH PASSWORD 'rbp' SUPERUSER;"
+          & "$pgBin\psql.exe" -h 127.0.0.1 -U postgres -c "CREATE DATABASE rbp_test OWNER rbp;"
+      - uses: actions/cache@v4
+        with:
+          path: poc/.cft
+          key: cft-win64-157.0.8103.78
+      - run: uv python install 3.13
+      - run: uv sync --all-packages --group compat
+      - run: uv run python poc/install_cft.py --version 157.0.8103.78
+      - run: uv run --directory services/control-server alembic upgrade head
+      - run: uv run pytest services/windows-worker packages/rbp-sdk/tests/test_sdk.py services/control-server/tests/test_captures_and_admin.py tests/compat/test_playwright_cdp.py tests/uat/test_security_regression.py tests/uat/test_fault_injection.py tests/uat/test_uat_suite.py
+
+  admin-console:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: web/admin-console
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 10
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+          cache-dependency-path: web/admin-console/pnpm-lock.yaml
+      - run: pnpm install --frozen-lockfile || pnpm install
+      - run: pnpm test
+      - run: pnpm lint
+      - run: pnpm build

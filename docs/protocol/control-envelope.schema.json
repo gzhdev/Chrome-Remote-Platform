@@ -1,0 +1,89 @@
+{
+  "$defs": {
+    "MessageType": {
+      "enum": [
+        "NODE_HELLO",
+        "NODE_WELCOME",
+        "NODE_SNAPSHOT",
+        "SNAPSHOT_ACK",
+        "HEARTBEAT",
+        "HEARTBEAT_ACK",
+        "CREATE_BROWSER",
+        "STOP_BROWSER",
+        "GET_BROWSER",
+        "OPEN_TUNNEL",
+        "CLOSE_TUNNEL",
+        "SCREENSHOT",
+        "ROTATE_CREDENTIAL",
+        "INSTANCE_EVENT",
+        "COMMAND_RESULT",
+        "ERROR"
+      ],
+      "title": "MessageType",
+      "type": "string"
+    }
+  },
+  "description": "Unified control WebSocket message envelope.",
+  "properties": {
+    "connection_epoch": {
+      "minimum": 0,
+      "title": "Connection Epoch",
+      "type": "integer"
+    },
+    "deadline_at": {
+      "anyOf": [
+        {
+          "format": "date-time",
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Deadline At"
+    },
+    "message_id": {
+      "format": "uuid",
+      "title": "Message Id",
+      "type": "string"
+    },
+    "node_id": {
+      "title": "Node Id",
+      "type": "string"
+    },
+    "payload": {
+      "additionalProperties": true,
+      "title": "Payload",
+      "type": "object"
+    },
+    "protocol_version": {
+      "default": "1.0",
+      "title": "Protocol Version",
+      "type": "string"
+    },
+    "request_id": {
+      "title": "Request Id",
+      "type": "string"
+    },
+    "sent_at": {
+      "format": "date-time",
+      "title": "Sent At",
+      "type": "string"
+    },
+    "type": {
+      "$ref": "#/$defs/MessageType"
+    }
+  },
+  "required": [
+    "type",
+    "message_id",
+    "request_id",
+    "node_id",
+    "connection_epoch",
+    "sent_at",
+    "payload"
+  ],
+  "title": "ControlEnvelope",
+  "type": "object"
+}
