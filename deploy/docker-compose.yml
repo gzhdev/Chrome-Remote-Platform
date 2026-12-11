@@ -90,11 +90,14 @@ services:
   nginx:
     image: ${RBP_NGINX_IMAGE:-nginx:1.27-alpine}
     restart: unless-stopped
+    environment:
+      RBP_HTTPS_PORT: ${RBP_HTTPS_PORT:-8443}
+      NGINX_ENVSUBST_FILTER: "RBP_HTTPS_PORT"
     ports:
       - "${RBP_HTTP_PORT:-8080}:80"
       - "${RBP_HTTPS_PORT:-8443}:443"
     volumes:
-      - ./nginx/rbp.conf:/etc/nginx/conf.d/default.conf:ro
+      - ./nginx/rbp.conf:/etc/nginx/templates/default.conf.template:ro
       - ${RBP_CERTS_DIR:-./certs}:/etc/nginx/certs:ro
       - ../web/admin-console/dist:/usr/share/nginx/html/console:ro
     depends_on:

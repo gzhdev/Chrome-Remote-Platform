@@ -50,10 +50,10 @@ PG_CONTAINER=rbp-postgres PGUSER=rbp PGDATABASE=rbp ./deploy/scripts/backup-pg.s
 2. **Pre-upgrade CDP Regression**: validate target CfT binary locally with `uv run pytest tests/compat/test_playwright_cdp.py`.
 3. **Preserve Profile Directory**: Confirm `RBP_WORKER_DATA_DIR/profiles` is outside the CfT installation folder and NEVER deleted during upgrade.
 4. **Upgrade CfT & Worker**:
-   - Stop Worker scheduled task/service (`Stop-ScheduledTask -TaskName RBP-Worker`).
+   - Stop Worker scheduled task/service (`Stop-ScheduledTask -TaskName RBP-Browser-Worker`).
    - Extract new pinned CfT version into a versioned directory, e.g. `C:\rbp\cft\<version>\chrome-win64\chrome.exe`.
    - Upgrade `rbp-worker` package and update `chrome_path` in `config.json`.
-   - Start Worker (`Start-ScheduledTask -TaskName RBP-Worker`), run smoke acquire + CDP test, then `Resume` node scheduling.
+   - Start Worker (`Start-ScheduledTask -TaskName RBP-Browser-Worker`), run smoke acquire + CDP test, then `Resume` node scheduling.
 5. **Rollback**:
    - Drain node, stop Worker, point `chrome_path` in `config.json` back to `C:\rbp\cft\<previous_version>\chrome-win64\chrome.exe`, re-install previous Worker wheel if needed, and start Worker.
    - Verify persistent profiles under `RBP_WORKER_DATA_DIR/profiles/<profile_id>/` launch cleanly and retain saved cookies/storage.

@@ -22,6 +22,18 @@
       "title": "Instance Id",
       "type": "string"
     },
+    "profile_id": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Profile Id"
+    },
     "reason": {
       "default": "requested",
       "title": "Reason",

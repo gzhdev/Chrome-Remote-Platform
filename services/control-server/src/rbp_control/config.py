@@ -2,13 +2,30 @@
 
 from __future__ import annotations
 
+from contextvars import ContextVar
 from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
 import yaml
 from pydantic import BaseModel, Field, model_validator
-from pydantic_settings import BaseSettings, SettingsConfigDict
+from pydantic.fields import FieldInfo
+from pydantic_settings import BaseSettings, PydanticBaseSettingsSource, SettingsConfigDict
+
+_pending_yaml_data: ContextVar[dict[str, Any] | None] = ContextVar(
+    "_pending_yaml_data", default=None
+)
+
+
+class _YamlDictSettingsSource(PydanticBaseSettingsSource):
+    """Low-priority settings source backed by parsed YAML dict (overridden by env vars)."""
+
+    def get_field_value(self, field: FieldInfo, field_name: str) -> tuple[Any, str, bool]:
+        data = _pending_yaml_data.get() or {}
+        return data.get(field_name), field_name, False
+
+    def __call__(self) -> dict[str, Any]:
+        return dict(_pending_yaml_data.get() or {})
 
 
 class ServiceSettings(BaseModel):
@@ -123,6 +140,23 @@ class ControlSettings(BaseSettings):
     internal: InternalRpcSettings = Field(default_factory=InternalRpcSettings)
 
     @classmethod
+    def settings_customise_sources(
+        cls,
+        settings_cls: type[BaseSettings],
+        init_settings: PydanticBaseSettingsSource,
+        env_settings: PydanticBaseSettingsSource,
+        dotenv_settings: PydanticBaseSettingsSource,
+        file_secret_settings: PydanticBaseSettingsSource,
+    ) -> tuple[PydanticBaseSettingsSource, ...]:
+        return (
+            init_settings,
+            env_settings,
+            dotenv_settings,
+            _YamlDictSettingsSource(settings_cls),
+            file_secret_settings,
+        )
+
+    @classmethod
     def from_yaml_and_env(cls, yaml_path: str | Path | None = None) -> ControlSettings:
         """Load defaults from YAML file if provided, with environment variables taking precedence."""
         data: dict[str, Any] = {}
@@ -132,7 +166,11 @@ class ControlSettings(BaseSettings):
                 loaded = yaml.safe_load(p.read_text(encoding="utf-8")) or {}
                 if isinstance(loaded, dict):
                     data = loaded
-        return cls(**data)
+        tok = _pending_yaml_data.set(data)
+        try:
+            return cls()
+        finally:
+            _pending_yaml_data.reset(tok)
 
 
 @lru_cache(maxsize=1)

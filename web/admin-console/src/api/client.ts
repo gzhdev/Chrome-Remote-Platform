@@ -12,6 +12,7 @@ export type LeaseListResponse = components["schemas"]["LeaseListResponse"];
 export type AcquisitionStatusOut = components["schemas"]["AcquisitionStatusOut"];
 export type AcquisitionListResponse = components["schemas"]["AcquisitionListResponse"];
 export type ProfileOut = components["schemas"]["ProfileOut"];
+export type ProfileAclEntryOut = components["schemas"]["ProfileAclEntryOut"];
 export type ProfileDetailOut = components["schemas"]["ProfileDetailOut"];
 export type PrincipalOut = components["schemas"]["PrincipalOut"];
 export type ProjectOut = components["schemas"]["ProjectOut"];
@@ -38,9 +39,14 @@ export function readCookie(name: string): string | null {
 }
 
 let fallbackCsrfToken: string | null = null;
+let onUnauthorizedHandler: (() => void) | null = null;
 
 export function setFallbackCsrfToken(token: string | null): void {
   fallbackCsrfToken = token;
+}
+
+export function setUnauthorizedHandler(handler: (() => void) | null): void {
+  onUnauthorizedHandler = handler;
 }
 
 const MUTATING_METHODS = new Set(["POST", "PUT", "PATCH", "DELETE"]);
@@ -79,6 +85,10 @@ export async function apiRequest<T>(
   }
 
   if (!resp.ok) {
+    if (resp.status === 401 && !(path === "/api/v1/auth/session" && method === "POST")) {
+      setFallbackCsrfToken(null);
+      onUnauthorizedHandler?.();
+    }
     const errObj =
       body && typeof body === "object" && "error" in body
         ? (body as { error?: { code?: string; message?: string } }).error
@@ -216,12 +226,12 @@ export const rbpApi = {
       { method: "DELETE" },
     ),
   putProfileAcl: (profileId: string, principalId: string, role: "user" | "manager") =>
-    apiRequest<ProfileDetailOut>(`/api/v1/profiles/${encodeURIComponent(profileId)}/acl`, {
+    apiRequest<ProfileAclEntryOut>(`/api/v1/profiles/${encodeURIComponent(profileId)}/acl`, {
       method: "PUT",
       body: JSON.stringify({ principal_id: principalId, role }),
     }),
   deleteProfileAcl: (profileId: string, principalId: string) =>
-    apiRequest<ProfileDetailOut>(
+    apiRequest<void>(
       `/api/v1/profiles/${encodeURIComponent(profileId)}/acl/${encodeURIComponent(principalId)}`,
       { method: "DELETE" },
     ),

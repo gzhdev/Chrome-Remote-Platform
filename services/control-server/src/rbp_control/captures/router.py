@@ -7,11 +7,12 @@ from typing import Any
 
 from fastapi import APIRouter, Depends, Header, Request, Response
 from pydantic import BaseModel, Field
-from sqlalchemy import select
+from rbp_protocol import PrincipalRole
+from sqlalchemy import or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from rbp_control.api.idempotency import execute_idempotent
-from rbp_control.auth.authz import authorize_instance_access
+from rbp_control.auth.authz import authorize_instance_access, get_administered_project_ids
 from rbp_control.auth.dependencies import AuthContext, get_db_session, require_scopes
 from rbp_control.captures.service import (
     create_screenshot_capture,
@@ -117,13 +118,24 @@ async def api_list_instance_captures(
     session: AsyncSession = Depends(get_db_session),
 ) -> list[CaptureOut]:
     await authorize_instance_access(session, ctx, instance_id, require_admin=False)
+    stmt = select(Capture).where(Capture.instance_id == instance_id)
+    if ctx.role == PrincipalRole.PLATFORM_ADMIN:
+        pass
+    elif ctx.role == PrincipalRole.PROJECT_ADMIN:
+        admin_pids = await get_administered_project_ids(session, ctx.principal.id)
+        if admin_pids:
+            stmt = stmt.where(
+                or_(
+                    Capture.requester_id == ctx.principal.id,
+                    Capture.project_id.in_(admin_pids),
+                )
+            )
+        else:
+            stmt = stmt.where(Capture.requester_id == ctx.principal.id)
+    else:
+        stmt = stmt.where(Capture.requester_id == ctx.principal.id)
     rows = (
-        await session.execute(
-            select(Capture)
-            .where(Capture.instance_id == instance_id)
-            .order_by(Capture.created_at.desc())
-            .limit(100)
-        )
+        await session.execute(stmt.order_by(Capture.created_at.desc()).limit(100))
     ).scalars().all()
     return [_cap_to_out(c) for c in rows]
 
@@ -203,6 +215,7 @@ async def api_upload_capture(
         max_upload_mb=settings.capture.max_upload_mb,
         capture_store=get_capture_store(request),
         pepper=settings.auth.server_pepper,
+        reconnect_grace_seconds=settings.lease.reconnect_grace_seconds,
     )
     return _cap_to_out(cap)
 

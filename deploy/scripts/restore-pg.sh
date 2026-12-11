@@ -11,7 +11,16 @@ if [[ ! -f "$DUMP_FILE" ]]; then
 fi
 
 if [[ -f "${DUMP_FILE}.sha256" ]]; then
-  sha256sum -c "${DUMP_FILE}.sha256"
+  EXPECTED_SHA="$(awk 'NR==1 {print $1}' "${DUMP_FILE}.sha256")"
+  if [[ -z "$EXPECTED_SHA" ]]; then
+    echo "Invalid checksum file: ${DUMP_FILE}.sha256" >&2
+    exit 1
+  fi
+  ACTUAL_SHA="$(sha256sum "$DUMP_FILE" | awk '{print $1}')"
+  if [[ "$ACTUAL_SHA" != "$EXPECTED_SHA" ]]; then
+    echo "SHA-256 checksum mismatch for ${DUMP_FILE}: expected ${EXPECTED_SHA}, got ${ACTUAL_SHA}" >&2
+    exit 1
+  fi
 fi
 
 if [[ -n "${PG_CONTAINER:-}" ]]; then

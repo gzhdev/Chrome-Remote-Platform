@@ -17,7 +17,7 @@ from rbp_protocol import (
     NodeState,
     ProfileMode,
     SnapshotAckPayload,
-    StopBrowserPayload,
+    protocol_supports_stop_profile_id,
 )
 from sqlalchemy import func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -210,6 +210,34 @@ async def authenticate_node_credential(
     return node, None
 
 
+async def _verify_active_node_credential_locked(
+    session: AsyncSession,
+    *,
+    node_id: str,
+    credential_hash: str,
+    now: datetime,
+) -> NodeCredential:
+    """Re-verify a specific node credential under the Node FOR UPDATE lock."""
+    cred = (
+        await session.execute(
+            select(NodeCredential)
+            .where(
+                NodeCredential.node_id == node_id,
+                NodeCredential.secret_hash == credential_hash,
+            )
+            .execution_options(populate_existing=True)
+        )
+    ).scalar_one_or_none()
+    if cred is None or cred.revoked_at is not None:
+        raise AppError(ErrorCode.UNAUTHENTICATED, "node_credential_revoked")
+    if cred.grace_until is not None:
+        if _ensure_aware(cred.grace_until) < now:
+            raise AppError(ErrorCode.UNAUTHENTICATED, "node_credential_expired")
+    elif _ensure_aware(cred.expires_at) <= now:
+        raise AppError(ErrorCode.UNAUTHENTICATED, "node_credential_expired")
+    return cred
+
+
 async def rotate_node_credential(
     session: AsyncSession,
     *,
@@ -218,10 +246,53 @@ async def rotate_node_credential(
     ttl_days: int,
     grace_seconds: int,
     request_id: str = "rotate",
+    initiating_credential_hash: str | None = None,
+    expected_connection_epoch: int | None = None,
     now: datetime | None = None,
 ) -> tuple[NodeCredential, str, datetime]:
-    """Issue a new credential for node_id and bound old active credentials with grace_until."""
+    """Issue a new credential for node_id under the Node lock, mutually exclusive with revoke."""
     cur_now = now or datetime.now(UTC)
+    node = (
+        await session.execute(
+            select(Node)
+            .where(Node.id == node_id)
+            .with_for_update()
+            .execution_options(populate_existing=True)
+        )
+    ).scalar_one_or_none()
+    if node is None:
+        raise AppError(ErrorCode.NOT_FOUND, "Node not found")
+
+    if expected_connection_epoch is not None and node.connection_epoch != expected_connection_epoch:
+        raise AppError(ErrorCode.STALE_EPOCH, "connection_epoch_superseded")
+
+    if initiating_credential_hash is not None:
+        await _verify_active_node_credential_locked(
+            session,
+            node_id=node_id,
+            credential_hash=initiating_credential_hash,
+            now=cur_now,
+        )
+    else:
+        active_creds = (
+            await session.execute(
+                select(NodeCredential).where(
+                    NodeCredential.node_id == node_id,
+                    NodeCredential.revoked_at.is_(None),
+                )
+            )
+        ).scalars().all()
+        has_valid = any(
+            (
+                _ensure_aware(c.grace_until) >= cur_now
+                if c.grace_until is not None
+                else _ensure_aware(c.expires_at) > cur_now
+            )
+            for c in active_creds
+        )
+        if not has_valid:
+            raise AppError(ErrorCode.UNAUTHENTICATED, "node_credential_revoked")
+
     grace_until = cur_now + timedelta(seconds=grace_seconds)
 
     await session.execute(
@@ -269,9 +340,14 @@ async def revoke_node_credentials(
     source_ip: str | None = None,
     now: datetime | None = None,
 ) -> Node:
-    """Revoke all credentials for node_id and transition node status to OFFLINE."""
+    """Revoke all credentials for node_id, advance connection_epoch, and transition node to OFFLINE."""
     node = (
-        await session.execute(select(Node).where(Node.id == node_id).with_for_update())
+        await session.execute(
+            select(Node)
+            .where(Node.id == node_id)
+            .with_for_update()
+            .execution_options(populate_existing=True)
+        )
     ).scalar_one_or_none()
     if node is None:
         raise AppError(ErrorCode.NOT_FOUND, "Node not found")
@@ -282,6 +358,7 @@ async def revoke_node_credentials(
         .where(NodeCredential.node_id == node_id, NodeCredential.revoked_at.is_(None))
         .values(revoked_at=cur_now)
     )
+    node.connection_epoch += 1
     node.status = NodeState.OFFLINE.value
     node.last_error = reason
     node.updated_at = cur_now
@@ -308,16 +385,29 @@ async def begin_node_connection(
     *,
     node_id: str,
     hello: NodeHelloPayload,
+    credential_hash: str | None = None,
     now: datetime | None = None,
 ) -> Node:
     """Increment connection_epoch and store NODE_HELLO capabilities; keep status PENDING until snapshot."""
     node = (
-        await session.execute(select(Node).where(Node.id == node_id).with_for_update())
+        await session.execute(
+            select(Node)
+            .where(Node.id == node_id)
+            .with_for_update()
+            .execution_options(populate_existing=True)
+        )
     ).scalar_one_or_none()
     if node is None:
         raise AppError(ErrorCode.NOT_FOUND, "Node not found")
 
     cur_now = now or datetime.now(UTC)
+    if credential_hash is not None:
+        await _verify_active_node_credential_locked(
+            session,
+            node_id=node_id,
+            credential_hash=credential_hash,
+            now=cur_now,
+        )
     node.connection_epoch += 1
     if node.connection_epoch > 1:
         NODE_CONTROL_RECONNECTS_TOTAL.labels(node_id=node_id).inc()
@@ -342,6 +432,39 @@ class OrphanStopDirective:
     instance_id: str
     generation: int
     delete_profile_dir: bool
+    profile_id: str | None = None
+
+
+async def verify_node_connection_active(
+    session: AsyncSession,
+    *,
+    node_id: str,
+    expected_connection_epoch: int,
+    credential_hash: str | None = None,
+    now: datetime | None = None,
+) -> Node:
+    """Verify under Node lock that connection_epoch has not been superseded and credential is active."""
+    cur_now = now or datetime.now(UTC)
+    node = (
+        await session.execute(
+            select(Node)
+            .where(Node.id == node_id)
+            .with_for_update(read=True)
+            .execution_options(populate_existing=True)
+        )
+    ).scalar_one_or_none()
+    if node is None:
+        raise AppError(ErrorCode.NOT_FOUND, "Node not found")
+    if node.connection_epoch != expected_connection_epoch:
+        raise AppError(ErrorCode.STALE_EPOCH, "connection_epoch_superseded")
+    if credential_hash is not None:
+        await _verify_active_node_credential_locked(
+            session,
+            node_id=node_id,
+            credential_hash=credential_hash,
+            now=cur_now,
+        )
+    return node
 
 
 async def reconcile_node_snapshot(
@@ -350,23 +473,43 @@ async def reconcile_node_snapshot(
     node_id: str,
     snapshot: NodeSnapshotPayload,
     request_id: str,
+    expected_connection_epoch: int | None = None,
+    credential_hash: str | None = None,
     now: datetime | None = None,
 ) -> tuple[SnapshotAckPayload, list[OrphanStopDirective]]:
     """Reconcile NODE_SNAPSHOT against central DB and transition node to ONLINE (or DEGRADED)."""
     cur_now = now or datetime.now(UTC)
     node = (
-        await session.execute(select(Node).where(Node.id == node_id).with_for_update())
+        await session.execute(
+            select(Node)
+            .where(Node.id == node_id)
+            .with_for_update()
+            .execution_options(populate_existing=True)
+        )
     ).scalar_one_or_none()
     if node is None:
         raise AppError(ErrorCode.NOT_FOUND, "Node not found")
+    if expected_connection_epoch is not None and node.connection_epoch != expected_connection_epoch:
+        raise AppError(ErrorCode.STALE_EPOCH, "connection_epoch_superseded")
+    if credential_hash is not None:
+        await _verify_active_node_credential_locked(
+            session,
+            node_id=node_id,
+            credential_hash=credential_hash,
+            now=cur_now,
+        )
 
     reported_by_id = {inst.instance_id: inst for inst in snapshot.instances}
     central_rows = (
         await session.execute(
-            select(BrowserInstance).where(
+            select(BrowserInstance)
+            .where(
                 BrowserInstance.node_id == node_id,
                 BrowserInstance.state != InstanceState.STOPPED.value,
             )
+            .order_by(BrowserInstance.id.asc())
+            .with_for_update()
+            .execution_options(populate_existing=True)
         )
     ).scalars().all()
     central_by_id = {inst.id: inst for inst in central_rows}
@@ -413,7 +556,8 @@ async def reconcile_node_snapshot(
 
             leases = (
                 await session.execute(
-                    select(Lease).where(
+                    select(Lease)
+                    .where(
                         Lease.instance_id == inst_id,
                         Lease.state.in_(
                             [
@@ -424,6 +568,9 @@ async def reconcile_node_snapshot(
                             ]
                         ),
                     )
+                    .order_by(Lease.id.asc())
+                    .with_for_update()
+                    .execution_options(populate_existing=True)
                 )
             ).scalars().all()
             for lease in leases:
@@ -459,13 +606,17 @@ async def reconcile_node_snapshot(
 
             leases = (
                 await session.execute(
-                    select(Lease).where(
+                    select(Lease)
+                    .where(
                         Lease.instance_id == inst_id,
                         Lease.instance_generation != rep.generation,
                         Lease.state.in_(
                             [LeaseState.ACTIVE.value, LeaseState.GRACE.value, LeaseState.REVOKING.value]
                         ),
                     )
+                    .order_by(Lease.id.asc())
+                    .with_for_update()
+                    .execution_options(populate_existing=True)
                 )
             ).scalars().all()
             for lease in leases:
@@ -499,7 +650,8 @@ async def reconcile_node_snapshot(
         c_inst.fenced_epoch = max(c_inst.fenced_epoch, rep.fenced_epoch)
         active_leases = (
             await session.execute(
-                select(Lease).where(
+                select(Lease)
+                .where(
                     Lease.instance_id == inst_id,
                     Lease.state.in_(
                         [
@@ -510,6 +662,9 @@ async def reconcile_node_snapshot(
                         ]
                     ),
                 )
+                .order_by(Lease.id.asc())
+                .with_for_update()
+                .execution_options(populate_existing=True)
             )
         ).scalars().all()
         if rep.state in {InstanceState.FAILED, InstanceState.STOPPED}:
@@ -531,11 +686,15 @@ async def reconcile_node_snapshot(
         elif c_inst.cleanup_pending:
             prof = await session.get(BrowserProfile, c_inst.profile_id)
             orphans.append(
-                StopBrowserPayload(
+                OrphanStopDirective(
                     instance_id=inst_id,
-                    reason="pending_cleanup_reconcile",
                     generation=rep.generation,
-                    delete_profile_dir=(prof is not None and prof.mode == ProfileMode.EPHEMERAL.value),
+                    delete_profile_dir=(
+                        protocol_supports_stop_profile_id(node.protocol_version)
+                        and prof is not None
+                        and prof.mode == ProfileMode.EPHEMERAL.value
+                    ),
+                    profile_id=c_inst.profile_id,
                 )
             )
         elif not active_leases and c_inst.state != InstanceState.STOPPING.value:
@@ -572,12 +731,35 @@ async def update_node_heartbeat(
     *,
     node_id: str,
     payload: HeartbeatPayload,
+    expected_connection_epoch: int | None = None,
+    credential_hash: str | None = None,
     now: datetime | None = None,
 ) -> Node | None:
-    """Update node metrics and transition between ONLINE and DEGRADED on soft thresholds."""
+    """Update node metrics and transition between ONLINE/DEGRADED (or recover heartbeat-timeout OFFLINE)."""
     cur_now = now or datetime.now(UTC)
-    node = await session.get(Node, node_id)
+    node = (
+        await session.execute(
+            select(Node)
+            .where(Node.id == node_id)
+            .with_for_update()
+            .execution_options(populate_existing=True)
+        )
+    ).scalar_one_or_none()
     if node is None:
+        return None
+    if expected_connection_epoch is not None and node.connection_epoch != expected_connection_epoch:
+        return None
+    if credential_hash is not None:
+        try:
+            await _verify_active_node_credential_locked(
+                session,
+                node_id=node_id,
+                credential_hash=credential_hash,
+                now=cur_now,
+            )
+        except AppError:
+            return None
+    if node.status == NodeState.OFFLINE.value and node.last_error != "heartbeat_timeout":
         return None
     old_status = node.status
     node.cpu_percent = payload.cpu_percent
@@ -599,6 +781,8 @@ async def update_node_heartbeat(
             or not payload.interactive_session
         )
         node.status = NodeState.DEGRADED.value if degraded else NodeState.ONLINE.value
+        if old_status == NodeState.OFFLINE.value and node.last_error == "heartbeat_timeout":
+            node.last_error = None
     await session.flush()
     used_instances = int(
         (
@@ -660,25 +844,38 @@ async def mark_stale_nodes_offline(
     """Fallback / watchdog transition to OFFLINE when last_seen_at exceeds threshold."""
     cur_now = now or datetime.now(UTC)
     cutoff = cur_now - timedelta(seconds=offline_after_seconds)
-    rows = (
-        await session.execute(
-            select(Node).where(
-                Node.status.in_(
-                    [NodeState.ONLINE.value, NodeState.DEGRADED.value, NodeState.PENDING.value]
-                ),
-                Node.last_seen_at.is_not(None),
-                Node.last_seen_at < cutoff,
+    # Use a conditional UPDATE so PostgreSQL re-checks last_seen_at < cutoff under row lock
+    # and never clobbers a concurrent heartbeat that already updated last_seen_at.
+    marked = list(
+        (
+            await session.execute(
+                update(Node)
+                .where(
+                    Node.status.in_(
+                        [NodeState.ONLINE.value, NodeState.DEGRADED.value, NodeState.PENDING.value]
+                    ),
+                    Node.last_seen_at.is_not(None),
+                    Node.last_seen_at < cutoff,
+                )
+                .values(
+                    status=NodeState.OFFLINE.value,
+                    last_error="heartbeat_timeout",
+                    updated_at=cur_now,
+                )
+                .returning(Node.id)
             )
         )
-    ).scalars().all()
-    marked: list[str] = []
-    for node in rows:
-        node.status = NodeState.OFFLINE.value
-        node.last_error = "heartbeat_timeout"
-        node.updated_at = cur_now
-        marked.append(node.id)
-        await notify_event(session, "node_changed", node.id)
+        .scalars()
+        .all()
+    )
     if marked:
+        await session.execute(
+            select(Node)
+            .where(Node.id.in_(marked))
+            .execution_options(populate_existing=True)
+        )
+        for nid in marked:
+            await notify_event(session, "node_changed", nid)
         await session.flush()
     return marked
 

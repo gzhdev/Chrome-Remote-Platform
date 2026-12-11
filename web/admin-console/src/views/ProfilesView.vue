@@ -41,12 +41,10 @@ async function openAcl(id: string) {
 
 async function grantAcl() {
   if (!selectedProfile.value || !aclPrincipalId.value.trim()) return;
+  const profileId = selectedProfile.value.id;
   try {
-    selectedProfile.value = await rbpApi.putProfileAcl(
-      selectedProfile.value.id,
-      aclPrincipalId.value.trim(),
-      aclRole.value,
-    );
+    await rbpApi.putProfileAcl(profileId, aclPrincipalId.value.trim(), aclRole.value);
+    selectedProfile.value = await rbpApi.getProfile(profileId);
     aclPrincipalId.value = "";
     ElMessage.success("ACL updated");
   } catch (err) {
@@ -56,7 +54,14 @@ async function grantAcl() {
 
 async function revokeAcl(principalId: string) {
   if (!selectedProfile.value) return;
-  selectedProfile.value = await rbpApi.deleteProfileAcl(selectedProfile.value.id, principalId);
+  const profileId = selectedProfile.value.id;
+  try {
+    await rbpApi.deleteProfileAcl(profileId, principalId);
+    selectedProfile.value = await rbpApi.getProfile(profileId);
+    ElMessage.success("ACL revoked");
+  } catch (err) {
+    ElMessage.error(err instanceof RbpApiError ? err.message : "Revoke ACL failed");
+  }
 }
 
 async function unbindHome(id: string) {

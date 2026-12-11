@@ -1,6 +1,6 @@
 # RBP V1 Security Regression Report (Task 19.5)
 
-Generated at: `2026-12-01T08:12:36.982168+00:00`
+Generated at: `2026-12-10T08:20:29.560523+00:00`
 
 | Security Check | Result | Details |
 |---|---|---|

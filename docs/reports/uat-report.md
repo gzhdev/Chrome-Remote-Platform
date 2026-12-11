@@ -1,13 +1,13 @@
 # RBP V1 Automated UAT Report
 
-Generated at: `2026-12-01T08:13:11.797441+00:00`
+Generated at: `2026-12-10T08:21:06.036106+00:00`
 
 | Case | Status | Evidence |
 |---|---|---|
 | UAT-001 | PASS | Worker outbound connect -> ONLINE |
 | UAT-002 | PASS | Interactive session maintained without RDP dependency |
 | UAT-011 | PASS | Outbound-only control + tunnel WSS verified |
-| UAT-003 | PASS | Headful CfT launched -> lease c23bbecf-2f3d-4809-8923-59a3938ba2ce ACTIVE |
+| UAT-003 | PASS | Headful CfT launched -> lease 02779f7d-fc21-47d0-ad72-e16eac8108fc ACTIVE |
 | UAT-021 | PASS | Duplicate Idempotency-Key returned identical lease |
 | UAT-007 | PASS | Second concurrent acquire rejected with PROFILE_IN_USE |
 | UAT-009 | PASS | Cross-user Profile/Lease IDOR denied with 404 |
@@ -22,7 +22,7 @@ Generated at: `2026-12-01T08:13:11.797441+00:00`
 | UAT-006 | PASS | Concurrent capacity reservation bounded <= max_instances |
 | UAT-016 | PASS | Revoking active lease fenced & closed CDP tunnel |
 | UAT-012 | PASS | Killed Chrome detected as FAILED; not silently reused |
-| UAT-013 | PASS | Worker restart recovered live Chrome PID 27252 |
+| UAT-013 | PASS | Worker restart recovered live Chrome PID 25528 |
 | UAT-015 | PASS | Reconnect incremented connection_epoch=2 |
 | UAT-014 | PASS | Stale heartbeat >35s marked node OFFLINE |
 | UAT-022 | PASS | Snapshot reconciliation preserved READY Chrome PID |

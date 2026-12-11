@@ -545,6 +545,7 @@ class ControlClient:
             if env.type == MessageType.STOP_BROWSER and isinstance(typed, StopBrowserPayload):
                 stopped = await self._instances.stop_instance(
                     typed.instance_id,
+                    profile_id=typed.profile_id,
                     generation=typed.generation,
                     reason=typed.reason,
                     delete_profile_dir=typed.delete_profile_dir,
@@ -555,6 +556,7 @@ class ControlClient:
                     data={
                         "instance_id": typed.instance_id,
                         "state": stopped.state if stopped else InstanceState.STOPPED.value,
+                        "profile_dir_deleted": bool(typed.delete_profile_dir),
                     },
                 )
 

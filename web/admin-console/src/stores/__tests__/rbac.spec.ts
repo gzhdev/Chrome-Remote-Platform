@@ -1,12 +1,13 @@
 import { describe, expect, it, vi, beforeEach } from "vitest";
 import { createPinia, setActivePinia } from "pinia";
 import { canAccessMeta, computeVisibleNavItems, useAuthStore } from "@/stores/auth";
-import { apiRequest, rbpApi, setFallbackCsrfToken } from "@/api/client";
+import { apiRequest, rbpApi, setFallbackCsrfToken, setUnauthorizedHandler } from "@/api/client";
 
 describe("Admin Console RBAC & CSRF client", () => {
   beforeEach(() => {
     setActivePinia(createPinia());
     setFallbackCsrfToken(null);
+    setUnauthorizedHandler(null);
   });
 
   it("hides admin menus and blocks admin routes when signed in as operator", () => {
@@ -118,5 +119,23 @@ describe("Admin Console RBAC & CSRF client", () => {
     await rbpApi.forceFenceLease("lease-1", "hung worker");
     expect(fetchMock.mock.calls[6][0]).toBe("/api/v1/leases/lease-1/force-fence");
     expect(fetchMock.mock.calls[6][1].body).toBe(JSON.stringify({ reason: "hung worker" }));
+  });
+
+  it("triggers unauthorized handler on 401 for non-login requests but preserves login 401 errors", async () => {
+    const onUnauth = vi.fn();
+    setUnauthorizedHandler(onUnauth);
+    const fetchMock = vi.fn().mockImplementation(async () =>
+      new Response(
+        JSON.stringify({ error: { code: "UNAUTHENTICATED", message: "Session expired" } }),
+        { status: 401, headers: { "content-type": "application/json" } },
+      ),
+    );
+    vi.stubGlobal("fetch", fetchMock);
+
+    await expect(rbpApi.login("bad-key")).rejects.toThrow("Session expired");
+    expect(onUnauth).not.toHaveBeenCalled();
+
+    await expect(rbpApi.listNodes()).rejects.toThrow("Session expired");
+    expect(onUnauth).toHaveBeenCalledTimes(1);
   });
 });

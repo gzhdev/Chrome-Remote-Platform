@@ -35,6 +35,7 @@ from rbp_control.leases.service import scan_leases_once
 from rbp_control.nodes.hub_client import HubClient
 from rbp_control.scheduling.service import dispatch_waiting_acquisitions, reap_idle_instances
 from rbp_protocol import (
+    PROTOCOL_VERSION,
     CommandResultPayload,
     ErrorCode,
     InstanceState,
@@ -123,7 +124,13 @@ class MockHubClient(HubClient):
             iid = str(p["instance_id"])
             self.node_instances.pop((node_id, iid), None)
             return CommandResultPayload(
-                ok=True, command_type=command_type, data={"instance_id": iid, "state": "STOPPED"}
+                ok=True,
+                command_type=command_type,
+                data={
+                    "instance_id": iid,
+                    "state": "STOPPED",
+                    "profile_dir_deleted": bool(p.get("delete_profile_dir")),
+                },
             )
 
         if command_type == MessageType.CLOSE_TUNNEL:
@@ -172,6 +179,7 @@ def _make_node(
         id=node_id,
         name=node_id,
         status=status,
+        protocol_version=PROTOCOL_VERSION,
         draining=False,
         reported_max_instances=reported_max,
         policy_max_instances=policy_max,

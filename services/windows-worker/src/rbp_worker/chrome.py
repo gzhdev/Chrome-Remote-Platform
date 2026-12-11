@@ -9,6 +9,7 @@ import inspect
 import json
 import os
 import socket
+import struct
 import subprocess
 import sys
 import threading
@@ -150,6 +151,14 @@ async def cdp_browser_close(
     )
 
 
+def _parse_png_dimensions(png_bytes: bytes) -> tuple[int, int] | None:
+    """Extract actual (width, height) in pixels from a PNG IHDR chunk."""
+    if len(png_bytes) < 24 or png_bytes[:8] != b"\x89PNG\r\n\x1a\n" or png_bytes[12:16] != b"IHDR":
+        return None
+    w, h = struct.unpack(">II", png_bytes[16:24])
+    return int(w), int(h)
+
+
 async def cdp_capture_target_screenshot(
     port: int,
     target_id: str,
@@ -204,6 +213,9 @@ async def cdp_capture_target_screenshot(
 
         shot = await _send("Page.captureScreenshot", params)
         png_bytes = base64.b64decode(shot["data"])
+        dims = _parse_png_dimensions(png_bytes)
+        if dims is not None:
+            width, height = dims
         return png_bytes, width, height, truncated
 
 

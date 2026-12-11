@@ -93,6 +93,10 @@ async def get_auth_context(
         role = PrincipalRole(principal.role)
         effective = ROLE_ALLOWED_SCOPES[role] & frozenset(cs.scopes)
         await session.commit()
+        # Schedule session & CSRF cookie refresh in middleware so it applies even to direct Response returns
+        is_prod = settings.service.environment == "production"
+        max_age = settings.auth.console_session_idle_minutes * 60
+        request.state.refresh_session_cookies = (session_cookie, cs.csrf_token, max_age, is_prod)
         return AuthContext(
             principal=principal,
             role=role,

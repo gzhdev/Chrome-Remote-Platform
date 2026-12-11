@@ -36,7 +36,7 @@ from rbp_worker.chrome import (
     launch_cft_browser,
 )
 from rbp_worker.config import WorkerSettings
-from rbp_worker.logging_setup import get_instance_log_path
+from rbp_worker.logging_setup import cleanup_old_logs, get_instance_log_path
 from rbp_worker.paths import UnsafePathError, resolve_safe_subdir
 from rbp_worker.store import InstanceRow, WorkerStore
 from rbp_worker.win32_utils import (
@@ -114,6 +114,7 @@ class InstanceManager:
         self._store = store
         self._reserve_lock = asyncio.Lock()
         self._instance_locks: dict[str, asyncio.Lock] = {}
+        self._profile_dir_locks: dict[str, asyncio.Lock] = {}
         self._inflight_starts: dict[str, asyncio.Task[LaunchedChrome]] = {}
         self._stop_requested: set[str] = set()
         self._jobs: dict[str, Win32JobObject] = {}
@@ -138,6 +139,13 @@ class InstanceManager:
         if lock is None:
             lock = asyncio.Lock()
             self._instance_locks[instance_id] = lock
+        return lock
+
+    def _get_profile_dir_lock(self, profile_id: str) -> asyncio.Lock:
+        lock = self._profile_dir_locks.get(profile_id)
+        if lock is None:
+            lock = asyncio.Lock()
+            self._profile_dir_locks[profile_id] = lock
         return lock
 
     def _persist_tracked_pids(
@@ -863,11 +871,32 @@ class InstanceManager:
                 await self._health_task
         self._health_task = None
 
+    def cleanup_expired_logs(self, *, now: datetime | None = None) -> int:
+        """Delete expired log files while skipping logs of active instances and worker.log."""
+        active_logs = [
+            row.log_path
+            for row in self._store.list_instances(active_only=True)
+            if row.log_path
+        ]
+        return cleanup_old_logs(
+            self._settings.logs_dir,
+            now=now,
+            exclude_paths=active_logs,
+        )
+
     async def _health_loop(self) -> None:
+        loop = asyncio.get_running_loop()
+        last_log_cleanup = loop.time()
+        log_cleanup_interval = 3600.0
         while True:
             await asyncio.sleep(self._settings.health_probe_interval_seconds)
             with contextlib.suppress(Exception):
                 await self.probe_health_once()
+            now_mono = loop.time()
+            if now_mono - last_log_cleanup >= log_cleanup_interval:
+                last_log_cleanup = now_mono
+                with contextlib.suppress(Exception):
+                    self.cleanup_expired_logs()
 
     def occupied_count(self) -> int:
         occupied = _occupied_states_set()
@@ -937,8 +966,8 @@ class InstanceManager:
         now_iso = datetime.now(UTC).isoformat()
 
         async with self._get_instance_lock(instance_id):
-            # Critical section: idempotency, capacity, resource soft limits, profile lock
-            async with self._reserve_lock:
+            # Critical section: serialize with profile dir cleanup, check capacity & acquire profile lock
+            async with self._get_profile_dir_lock(profile_id), self._reserve_lock:
                 self._stop_requested.discard(instance_id)
                 existing = self._store.get_instance(instance_id)
                 if existing is not None and existing.state != InstanceState.STOPPED.value:
@@ -1159,10 +1188,39 @@ class InstanceManager:
                 f"Profile directory still present after deletion: {path}",
             )
 
+    async def _delete_profile_dir_if_unlocked(
+        self,
+        profile_id: str,
+        path: Path,
+        *,
+        allowed_holder: str | None = None,
+    ) -> None:
+        """Delete a profile dir while holding its per-profile lock and verifying no active holder."""
+        async with self._get_profile_dir_lock(profile_id):
+            async with self._reserve_lock:
+                lock_holder = self._store.get_profile_lock(profile_id)
+                if lock_holder is not None and lock_holder != allowed_holder:
+                    raise InstanceError(
+                        ErrorCode.PROFILE_IN_USE,
+                        f"Profile {profile_id} is locked by instance {lock_holder}",
+                    )
+                for other in self._store.list_instances():
+                    if (
+                        other.profile_id == profile_id
+                        and other.instance_id != allowed_holder
+                        and other.state != InstanceState.STOPPED.value
+                    ):
+                        raise InstanceError(
+                            ErrorCode.PROFILE_IN_USE,
+                            f"Profile {profile_id} is in use by instance {other.instance_id}",
+                        )
+            await self._delete_dir_strict(path)
+
     async def stop_instance(
         self,
         instance_id: str,
         *,
+        profile_id: str | None = None,
         generation: int | None = None,
         reason: str = "requested",
         delete_profile_dir: bool = False,
@@ -1183,6 +1241,7 @@ class InstanceManager:
             async with self._get_instance_lock(instance_id):
                 return await self._stop_instance_locked(
                     instance_id,
+                    profile_id=profile_id,
                     generation=generation,
                     reason=reason,
                     delete_profile_dir=delete_profile_dir,
@@ -1194,6 +1253,7 @@ class InstanceManager:
         self,
         instance_id: str,
         *,
+        profile_id: str | None = None,
         generation: int | None = None,
         reason: str = "requested",
         delete_profile_dir: bool = False,
@@ -1201,11 +1261,14 @@ class InstanceManager:
         row = self._store.get_instance(instance_id)
         if row is None:
             if delete_profile_dir:
+                target_dir_id = profile_id or instance_id
                 try:
-                    p_dir = resolve_safe_subdir(self._settings.profiles_dir, instance_id)
+                    p_dir = resolve_safe_subdir(self._settings.profiles_dir, target_dir_id)
                 except UnsafePathError as exc:
                     raise InstanceError(ErrorCode.VALIDATION_FAILED, str(exc)) from exc
-                await self._delete_dir_strict(p_dir)
+                await self._delete_profile_dir_if_unlocked(
+                    target_dir_id, p_dir, allowed_holder=None
+                )
             return None
         if generation is not None and row.generation != generation:
             raise InstanceError(
@@ -1215,7 +1278,9 @@ class InstanceManager:
             )
         if row.state == InstanceState.STOPPED.value:
             if delete_profile_dir:
-                await self._delete_dir_strict(Path(row.user_data_dir))
+                await self._delete_profile_dir_if_unlocked(
+                    row.profile_id, Path(row.user_data_dir), allowed_holder=None
+                )
             return row
 
         cur_state = InstanceState(row.state)
@@ -1315,7 +1380,9 @@ class InstanceManager:
         # 5) Clean up ephemeral / deleted profile dir (strictly verified) & download dir
         is_ephemeral = row.profile_mode == ProfileMode.EPHEMERAL.value or delete_profile_dir
         if is_ephemeral:
-            await self._delete_dir_strict(Path(row.user_data_dir))
+            await self._delete_profile_dir_if_unlocked(
+                row.profile_id, Path(row.user_data_dir), allowed_holder=instance_id
+            )
         with contextlib.suppress(OSError):
             await asyncio.to_thread(shutil.rmtree, row.downloads_dir, True)
 

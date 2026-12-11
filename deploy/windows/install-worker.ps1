@@ -52,9 +52,15 @@ foreach ($d in $dirs) {
     New-Item -ItemType Directory -Path $d -Force | Out-Null
 }
 
-# Restrict DataDir ACL so only SYSTEM, Administrators, and RunnerUser have access
+# Restrict DataDir ACL using locale-independent built-in SIDs (SYSTEM, Administrators) + RunnerUser
 icacls $DataDir /inheritance:r | Out-Null
-icacls $DataDir /grant "SYSTEM:(OI)(CI)F" "Administrators:(OI)(CI)F" "${RunnerUser}:(OI)(CI)M" | Out-Null
+if ($LASTEXITCODE -ne 0) {
+    throw "Failed to disable ACL inheritance on $DataDir (icacls exit code $LASTEXITCODE)"
+}
+icacls $DataDir /grant "*S-1-5-18:(OI)(CI)F" "*S-1-5-32-544:(OI)(CI)F" "${RunnerUser}:(OI)(CI)M" | Out-Null
+if ($LASTEXITCODE -ne 0) {
+    throw "Failed to grant ACL permissions on $DataDir (icacls exit code $LASTEXITCODE)"
+}
 
 # 3. Install pinned Chrome for Testing (from local archive or official endpoint)
 $chromeExe = "$DataDir\cft\chrome.exe"

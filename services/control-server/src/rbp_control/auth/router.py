@@ -203,6 +203,7 @@ async def get_current_session(ctx: AuthContext = Depends(get_auth_context)) -> S
 
 @router.delete("/auth/session", status_code=204)
 async def logout_console_session(
+    request: Request,
     response: Response,
     ctx: AuthContext = Depends(get_auth_context),
     session: AsyncSession = Depends(get_db_session),
@@ -212,6 +213,7 @@ async def logout_console_session(
         if cs is not None:
             cs.revoked_at = datetime.now(UTC)
             await session.commit()
+    request.state.session_logged_out = True
     response.delete_cookie("rbp_session", path="/")
     response.delete_cookie("rbp_csrf", path="/")
 

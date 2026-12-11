@@ -49,6 +49,7 @@ from rbp_control.errors import AppError
 from rbp_control.events import notify_event
 from rbp_control.leases.service import (
     ACTIVE_RESERVATION_STATUSES,
+    dispatch_stop_and_delete_profile_dir,
     grant_lease_for_instance,
     reconcile_uncertain_create,
 )
@@ -92,43 +93,59 @@ async def _verify_grant_auth(
     profile_id: str | None,
     key_id: str | None,
     session_id: str | None,
-    check_now: datetime,
-) -> None:
-    principal = (
-        await session.execute(
-            select(Principal)
-            .where(Principal.id == principal_id)
+    check_now: datetime | None = None,
+    now_fn: Callable[[], datetime] | None = None,
+    lock: bool = True,
+) -> datetime:
+    p_stmt = (
+        select(Principal)
+        .where(Principal.id == principal_id)
+        .execution_options(populate_existing=True)
+    )
+    if lock:
+        p_stmt = p_stmt.with_for_update()
+    principal = (await session.execute(p_stmt)).scalar_one_or_none()
+
+    k_rec: ApiKey | None = None
+    if isinstance(key_id, str) and key_id:
+        k_stmt = (
+            select(ApiKey)
+            .where(ApiKey.id == key_id)
             .execution_options(populate_existing=True)
         )
-    ).scalar_one_or_none()
+        if lock:
+            k_stmt = k_stmt.with_for_update()
+        k_rec = (await session.execute(k_stmt)).scalar_one_or_none()
+
+    cs_rec: ConsoleSession | None = None
+    if isinstance(session_id, str) and session_id:
+        cs_stmt = (
+            select(ConsoleSession)
+            .where(ConsoleSession.id == session_id)
+            .execution_options(populate_existing=True)
+        )
+        if lock:
+            cs_stmt = cs_stmt.with_for_update()
+        cs_rec = (await session.execute(cs_stmt)).scalar_one_or_none()
+
+    # Re-read live clock AFTER acquiring principal & credential locks so credentials
+    # that expired while waiting for a lock are never accepted.
+    effective_now = now_fn() if now_fn is not None else (check_now or datetime.now(UTC))
+
     if principal is None or principal.status != "ACTIVE":
         raise AppError(ErrorCode.UNAUTHENTICATED, "principal_or_credential_revoked")
     if isinstance(key_id, str) and key_id:
-        k_rec = (
-            await session.execute(
-                select(ApiKey)
-                .where(ApiKey.id == key_id)
-                .execution_options(populate_existing=True)
-            )
-        ).scalar_one_or_none()
         if (
             k_rec is None
             or k_rec.revoked_at is not None
-            or (k_rec.expires_at is not None and _aware(k_rec.expires_at) <= check_now)
+            or (k_rec.expires_at is not None and _aware(k_rec.expires_at) <= effective_now)
         ):
             raise AppError(ErrorCode.UNAUTHENTICATED, "principal_or_credential_revoked")
     if isinstance(session_id, str) and session_id:
-        cs_rec = (
-            await session.execute(
-                select(ConsoleSession)
-                .where(ConsoleSession.id == session_id)
-                .execution_options(populate_existing=True)
-            )
-        ).scalar_one_or_none()
         if (
             cs_rec is None
             or cs_rec.revoked_at is not None
-            or _aware(cs_rec.expires_at) <= check_now
+            or _aware(cs_rec.expires_at) <= effective_now
         ):
             raise AppError(ErrorCode.UNAUTHENTICATED, "principal_or_credential_revoked")
     if profile_id is not None:
@@ -142,6 +159,72 @@ async def _verify_grant_auth(
             session_id=session_id,
         )
         await authorize_profile(session, synth_ctx, profile_id, require_manage=False)
+    return effective_now
+
+
+async def _has_waiting_request_for_profile(
+    session: AsyncSession,
+    *,
+    profile_id: str,
+    now: datetime,
+) -> bool:
+    waiting_id = (
+        await session.execute(
+            select(AcquisitionRequest.id)
+            .where(
+                AcquisitionRequest.state == AcquisitionState.WAITING.value,
+                AcquisitionRequest.profile_id == profile_id,
+                AcquisitionRequest.deadline_at > now,
+            )
+            .limit(1)
+        )
+    ).scalar_one_or_none()
+    return waiting_id is not None
+
+
+async def _count_competing_waiting_for_node(
+    session: AsyncSession,
+    *,
+    node: Node,
+    now: datetime,
+) -> int:
+    waiting_rows = (
+        await session.execute(
+            select(AcquisitionRequest).where(
+                AcquisitionRequest.state == AcquisitionState.WAITING.value,
+                AcquisitionRequest.deadline_at > now,
+            )
+        )
+    ).scalars().all()
+    if not waiting_rows:
+        return 0
+    node_tag_set = set(node.tags or [])
+    competing = 0
+    for req in waiting_rows:
+        req_tags = list((req.request_json or {}).get("node_tags") or [])
+        if req_tags and not set(req_tags).issubset(node_tag_set):
+            continue
+        if req.profile_id is None:
+            competing += 1
+            continue
+        prof = await session.get(BrowserProfile, req.profile_id)
+        if prof is None or prof.status in {ProfileStatus.DELETED.value, ProfileStatus.DELETING.value}:
+            continue
+        if prof.home_node_id is not None and prof.home_node_id != node.id:
+            continue
+        existing_inst_id = (
+            await session.execute(
+                select(BrowserInstance.id)
+                .where(
+                    BrowserInstance.profile_id == prof.id,
+                    BrowserInstance.state != InstanceState.STOPPED.value,
+                )
+                .limit(1)
+            )
+        ).scalar_one_or_none()
+        if existing_inst_id is None:
+            competing += 1
+    return competing
 
 
 async def _check_quotas(
@@ -413,6 +496,7 @@ async def _attempt_allocate_once(
     cur_now = _now()
     profile: BrowserProfile | None = None
 
+    profile_lock_held = False
     if profile_id is not None:
         # Lock profile row cleanly with populate_existing to serialize against concurrent delete
         profile = (
@@ -428,6 +512,20 @@ async def _attempt_allocate_once(
             ProfileStatus.DELETING.value,
         }:
             return "fatal", None, False, ErrorCode.PROFILE_NOT_FOUND.value, {"reason": "not_found"}
+        profile_lock_held = True
+
+        # Do not let synchronous callers cut in front of earlier WAITING requests for this profile
+        if acquisition_request_id is None and await _has_waiting_request_for_profile(
+            session, profile_id=profile.id, now=cur_now
+        ):
+            await session.rollback()
+            return (
+                "retryable_full",
+                None,
+                False,
+                ErrorCode.PROFILE_IN_USE.value,
+                {"reason": "profile_in_use", "queued_behind_waiting": True},
+            )
 
         # Check existing active instance or unreconciled reservation for this profile
         active_res = (
@@ -439,6 +537,7 @@ async def _attempt_allocate_once(
             )
         ).scalar_one_or_none()
         if active_res is not None:
+            await session.rollback()
             return (
                 "retryable_full",
                 None,
@@ -447,16 +546,49 @@ async def _attempt_allocate_once(
                 {"reason": "profile_in_use"},
             )
 
-        existing_inst = (
+        # Peek existing non-stopped instance first so we can lock Node BEFORE BrowserInstance
+        # (matching reconcile_node_snapshot's Node -> BrowserInstance lock order to prevent deadlocks).
+        peek_row = (
             await session.execute(
-                select(BrowserInstance)
-                .where(
+                select(BrowserInstance.id, BrowserInstance.node_id).where(
                     BrowserInstance.profile_id == profile.id,
                     BrowserInstance.state != InstanceState.STOPPED.value,
                 )
-                .with_for_update()
             )
-        ).scalar_one_or_none()
+        ).one_or_none()
+
+        existing_inst: BrowserInstance | None = None
+        node: Node | None = None
+        if peek_row is not None:
+            peek_inst_id, peek_node_id = peek_row
+            node = (
+                await session.execute(
+                    select(Node)
+                    .where(Node.id == peek_node_id)
+                    .with_for_update()
+                    .execution_options(populate_existing=True)
+                )
+            ).scalar_one_or_none()
+            existing_inst = (
+                await session.execute(
+                    select(BrowserInstance)
+                    .where(
+                        BrowserInstance.id == peek_inst_id,
+                        BrowserInstance.state != InstanceState.STOPPED.value,
+                    )
+                    .with_for_update()
+                    .execution_options(populate_existing=True)
+                )
+            ).scalar_one_or_none()
+            if existing_inst is not None and existing_inst.node_id != peek_node_id:
+                node = (
+                    await session.execute(
+                        select(Node)
+                        .where(Node.id == existing_inst.node_id)
+                        .with_for_update()
+                        .execution_options(populate_existing=True)
+                    )
+                ).scalar_one_or_none()
 
         if existing_inst is not None:
             active_states = [s.value for s in ACTIVE_LEASE_STATES]
@@ -470,6 +602,7 @@ async def _attempt_allocate_once(
             ).scalar_one_or_none()
             if existing_lease is not None:
                 PROFILE_LOCK_CONFLICTS_TOTAL.inc()
+                await session.rollback()
                 return (
                     "retryable_full",
                     None,
@@ -478,14 +611,6 @@ async def _attempt_allocate_once(
                     {"reason": "profile_in_use"},
                 )
 
-            node = (
-                await session.execute(
-                    select(Node)
-                    .where(Node.id == existing_inst.node_id)
-                    .with_for_update()
-                    .execution_options(populate_existing=True)
-                )
-            ).scalar_one_or_none()
             if (
                 reuse
                 and existing_inst.state == InstanceState.READY.value
@@ -511,8 +636,16 @@ async def _attempt_allocate_once(
                         project_id=project_id,
                         lock=True,
                     )
-                    # Read clock AFTER acquiring all locks so expiry & auth checks reflect lock-time reality
-                    grant_now = _now()
+                    # Acquire principal/credential locks FIRST, then read live clock under lock
+                    grant_now = await _verify_grant_auth(
+                        session,
+                        principal_id=principal_id,
+                        profile_id=profile.id,
+                        key_id=key_id,
+                        session_id=session_id,
+                        now_fn=_now,
+                        lock=True,
+                    )
                     if acq_row is not None and _aware(acq_row.deadline_at) <= grant_now:
                         acq_row.state = AcquisitionState.EXPIRED.value
                         acq_row.error_code = ErrorCode.RESOURCE_EXHAUSTED.value
@@ -520,14 +653,6 @@ async def _attempt_allocate_once(
                         acq_row.updated_at = grant_now
                         await session.commit()
                         return "fatal", None, False, ErrorCode.RESOURCE_EXHAUSTED.value, {"reason": "expired"}
-                    await _verify_grant_auth(
-                        session,
-                        principal_id=principal_id,
-                        profile_id=profile.id,
-                        key_id=key_id,
-                        session_id=session_id,
-                        check_now=grant_now,
-                    )
                 except AppError as q_exc:
                     await session.rollback()
                     return (
@@ -604,8 +729,10 @@ async def _attempt_allocate_once(
                     db_old.cleanup_pending = False
                     db_old.updated_at = db_old.stopped_at
                     await session.commit()
+                profile_lock_held = False
             else:
                 # CREATING, STARTING, UNHEALTHY, STOPPING -> profile currently busy
+                await session.rollback()
                 return (
                     "retryable_full",
                     None,
@@ -616,15 +743,92 @@ async def _attempt_allocate_once(
 
     # Create new instance path (handle node failover if node rejects)
     rejected_node_ids: set[str] = set()
+    queued_behind_node_waiting = False
     for _attempt in range(5):
+        if profile_id is not None and not profile_lock_held:
+            # Reload & re-lock BrowserProfile in a fresh transaction after any rollback/commit
+            profile = (
+                await session.execute(
+                    select(BrowserProfile)
+                    .where(BrowserProfile.id == profile_id)
+                    .with_for_update()
+                    .execution_options(populate_existing=True)
+                )
+            ).scalar_one_or_none()
+            if profile is None or profile.status in {
+                ProfileStatus.DELETED.value,
+                ProfileStatus.DELETING.value,
+            }:
+                return "fatal", None, False, ErrorCode.PROFILE_NOT_FOUND.value, {"reason": "not_found"}
+            profile_lock_held = True
+            if acquisition_request_id is None and await _has_waiting_request_for_profile(
+                session, profile_id=profile.id, now=_now()
+            ):
+                return (
+                    "retryable_full",
+                    None,
+                    False,
+                    ErrorCode.PROFILE_IN_USE.value,
+                    {"reason": "profile_in_use", "queued_behind_waiting": True},
+                )
+            active_res = (
+                await session.execute(
+                    select(CapacityReservation).where(
+                        CapacityReservation.profile_id == profile.id,
+                        CapacityReservation.status.in_(ACTIVE_RESERVATION_STATUSES),
+                    )
+                )
+            ).scalar_one_or_none()
+            if active_res is not None:
+                return (
+                    "retryable_full",
+                    None,
+                    False,
+                    ErrorCode.PROFILE_IN_USE.value,
+                    {"reason": "profile_in_use"},
+                )
+            concurrent_inst = (
+                await session.execute(
+                    select(BrowserInstance.id)
+                    .where(
+                        BrowserInstance.profile_id == profile.id,
+                        BrowserInstance.state != InstanceState.STOPPED.value,
+                    )
+                    .limit(1)
+                )
+            ).scalar_one_or_none()
+            if concurrent_inst is not None:
+                return (
+                    "retryable_full",
+                    None,
+                    False,
+                    ErrorCode.PROFILE_IN_USE.value,
+                    {"reason": "profile_in_use"},
+                )
+        elif profile_id is None:
+            profile = None
+
+        profile_home_node_id = profile.home_node_id if profile is not None else None
         scored, reason, evaluated_count = await _evaluate_candidate_nodes(
             session,
-            home_node_id=profile.home_node_id if profile else None,
+            home_node_id=profile_home_node_id,
             required_tags=required_tags,
             rejected_node_ids=rejected_node_ids,
             now=cur_now,
         )
         if not scored:
+            if queued_behind_node_waiting:
+                return (
+                    "retryable_full",
+                    None,
+                    False,
+                    ErrorCode.RESOURCE_EXHAUSTED.value,
+                    {
+                        "reason": "all_nodes_full",
+                        "evaluated_nodes": evaluated_count,
+                        "queued_behind_waiting": True,
+                    },
+                )
             if reason == "home_node_offline":
                 return (
                     "retryable_full",
@@ -633,7 +837,7 @@ async def _attempt_allocate_once(
                     ErrorCode.NODE_OFFLINE.value,
                     {
                         "reason": "home_node_offline",
-                        "home_node_id": profile.home_node_id if profile else None,
+                        "home_node_id": profile_home_node_id,
                         "evaluated_nodes": evaluated_count,
                     },
                 )
@@ -675,6 +879,7 @@ async def _attempt_allocate_once(
                     ErrorCode.RESOURCE_EXHAUSTED.value,
                     {"reason": "all_nodes_full", "evaluated_nodes": evaluated_count},
                 )
+            profile_lock_held = False
             continue
 
         target_node = nodes_with_slot[0][0]
@@ -688,16 +893,31 @@ async def _attempt_allocate_once(
             )
         ).scalar_one()
         if not _node_eligible(locked_node, required_tags):
+            rejected_id = locked_node.id
             await session.rollback()
-            rejected_node_ids.add(locked_node.id)
+            profile_lock_held = False
+            rejected_node_ids.add(rejected_id)
             continue
         eff_cap = compute_effective_capacity(
             locked_node.reported_max_instances, locked_node.policy_max_instances
         )
         occ, res_cnt = await _count_node_load(session, locked_node.id, cur_now)
-        if eff_cap - occ - res_cnt <= 0:
+        free_slots = eff_cap - occ - res_cnt
+        if free_slots <= 0:
             await session.rollback()
+            profile_lock_held = False
             continue
+        if acquisition_request_id is None:
+            competing_waiting = await _count_competing_waiting_for_node(
+                session, node=locked_node, now=_now()
+            )
+            if free_slots <= competing_waiting:
+                rejected_id = locked_node.id
+                await session.rollback()
+                profile_lock_held = False
+                rejected_node_ids.add(rejected_id)
+                queued_behind_node_waiting = True
+                continue
 
         # Create ephemeral profile inside reservation if none supplied
         if profile is None:
@@ -708,22 +928,27 @@ async def _attempt_allocate_once(
                 now=cur_now,
             )
 
+        locked_node_id = locked_node.id
+        profile_id_val = profile.id
+        profile_mode_val = profile.mode
         pre_instance_id = str(uuid.uuid4())
         create_deadline = float(settings.scheduler.create_command_deadline_seconds)
         reservation = CapacityReservation(
             id=str(uuid.uuid4()),
-            node_id=locked_node.id,
-            profile_id=profile.id,
+            node_id=locked_node_id,
+            profile_id=profile_id_val,
             request_id=request_id,
             instance_id=pre_instance_id,
             status="ACTIVE",
             expires_at=cur_now + timedelta(seconds=create_deadline + 10.0),
         )
+        reservation_id = reservation.id
         session.add(reservation)
         try:
             await session.commit()
         except IntegrityError:
             await session.rollback()
+            profile_lock_held = False
             return (
                 "retryable_full",
                 None,
@@ -731,13 +956,14 @@ async def _attempt_allocate_once(
                 ErrorCode.PROFILE_IN_USE.value,
                 {"reason": "profile_in_use"},
             )
+        profile_lock_held = False
 
         entry: dict[str, Any] = {
-            "reservation_id": reservation.id,
+            "reservation_id": reservation_id,
             "instance_id": pre_instance_id,
-            "node_id": locked_node.id,
-            "profile_id": profile.id,
-            "profile_mode": profile.mode,
+            "node_id": locked_node_id,
+            "profile_id": profile_id_val,
+            "profile_mode": profile_mode_val,
             "generation": 1,
             "next_lease_epoch": 1,
             "fenced_epoch": 0,
@@ -754,12 +980,12 @@ async def _attempt_allocate_once(
         cmd_err_msg = ""
         try:
             cmd_res = await hub_client.send_command(
-                locked_node.id,
+                locked_node_id,
                 command_type=MessageType.CREATE_BROWSER,
                 payload=CreateBrowserPayload(
                     instance_id=pre_instance_id,
-                    profile_id=profile.id,
-                    profile_mode=ProfileMode(profile.mode),
+                    profile_id=profile_id_val,
+                    profile_mode=ProfileMode(profile_mode_val),
                     lease_epoch=1,
                 ),
                 request_id=f"create-{pre_instance_id}",
@@ -774,7 +1000,7 @@ async def _attempt_allocate_once(
                 # 10.3 On CREATE timeout, reconcile via GET_BROWSER before deciding cleanup/promote
                 try:
                     rec_res = await hub_client.send_command(
-                        locked_node.id,
+                        locked_node_id,
                         command_type=MessageType.GET_BROWSER,
                         payload=GetBrowserPayload(instance_id=pre_instance_id, include_targets=False),
                         request_id=f"reconcile-create-{pre_instance_id}",
@@ -793,11 +1019,11 @@ async def _attempt_allocate_once(
             await reconcile_uncertain_create(
                 session,
                 hub_client=hub_client,
-                reservation_id=reservation.id,
+                reservation_id=reservation_id,
                 instance_id=pre_instance_id,
-                node_id=locked_node.id,
-                profile_id=profile.id,
-                profile_mode=profile.mode,
+                node_id=locked_node_id,
+                profile_id=profile_id_val,
+                profile_mode=profile_mode_val,
                 reason="create_cancelled_reconcile",
             )
             raise
@@ -805,8 +1031,8 @@ async def _attempt_allocate_once(
         # Release reservation on confirmed pre-launch failure, reconcile uncertain errors, or promote
         INSTANCE_CREATE_SECONDS.observe(max(0.0, time.monotonic() - create_t0))
         INSTANCE_CREATE_TOTAL.labels(outcome="ok" if cmd_ok else "failed").inc()
-        db_res = await session.get(CapacityReservation, reservation.id)
-        db_profile = await session.get(BrowserProfile, profile.id)
+        db_res = await session.get(CapacityReservation, reservation_id)
+        db_profile = await session.get(BrowserProfile, profile_id_val)
         if not cmd_ok or db_profile is None:
             entry["completed"] = True
             pre_launch_errors = {
@@ -826,18 +1052,19 @@ async def _attempt_allocate_once(
                 await reconcile_uncertain_create(
                     session,
                     hub_client=hub_client,
-                    reservation_id=reservation.id,
+                    reservation_id=reservation_id,
                     instance_id=pre_instance_id,
-                    node_id=locked_node.id,
-                    profile_id=profile.id,
-                    profile_mode=profile.mode,
+                    node_id=locked_node_id,
+                    profile_id=profile_id_val,
+                    profile_mode=profile_mode_val,
                     reason="create_failed_reconcile",
                 )
 
             # 10.2 Failover to another node on capacity/pressure rejection if NOT pinned to home_node
             if cmd_err_code in {ErrorCode.NODE_CAPACITY_REACHED, ErrorCode.RESOURCE_EXHAUSTED}:
-                rejected_node_ids.add(locked_node.id)
-                if db_profile is not None and db_profile.home_node_id is None and profile_id is not None:
+                rejected_node_ids.add(locked_node_id)
+                if profile_home_node_id is None and profile_id is not None:
+                    profile_lock_held = False
                     continue
                 if profile_id is None:
                     profile = None
@@ -861,7 +1088,7 @@ async def _attempt_allocate_once(
         locked_res = (
             await session.execute(
                 select(CapacityReservation)
-                .where(CapacityReservation.id == reservation.id)
+                .where(CapacityReservation.id == reservation_id)
                 .with_for_update()
                 .execution_options(populate_existing=True)
             )
@@ -878,11 +1105,23 @@ async def _attempt_allocate_once(
             )
 
         entry["generation"] = cmd_gen
-        # Atomically lock queued request + quotas FIRST, then read live clock under lock
+        # Canonical lock order: Reservation -> Node -> AcquisitionRequest -> Quotas -> Principal/Creds
         cancelled_or_expired = False
         expired_midflight = False
         quota_err: AppError | None = None
         acq_row: AcquisitionRequest | None = None
+        node_ineligible_midflight = False
+
+        fresh_node = (
+            await session.execute(
+                select(Node)
+                .where(Node.id == locked_node_id)
+                .with_for_update()
+                .execution_options(populate_existing=True)
+            )
+        ).scalar_one_or_none()
+        if fresh_node is None or not _node_eligible(fresh_node, required_tags):
+            node_ineligible_midflight = True
 
         if acquisition_request_id is not None:
             acq_row = (
@@ -897,7 +1136,7 @@ async def _attempt_allocate_once(
                 cancelled_or_expired = True
 
         grant_now = _now()
-        if not cancelled_or_expired:
+        if not cancelled_or_expired and not node_ineligible_midflight:
             try:
                 await _check_quotas(
                     session,
@@ -905,26 +1144,26 @@ async def _attempt_allocate_once(
                     project_id=project_id,
                     lock=True,
                 )
-                grant_now = _now()
+                # Acquire principal/credential locks FIRST, then read live clock under lock
+                grant_now = await _verify_grant_auth(
+                    session,
+                    principal_id=principal_id,
+                    profile_id=profile_id,
+                    key_id=key_id,
+                    session_id=session_id,
+                    now_fn=_now,
+                    lock=True,
+                )
                 if acq_row is not None and _aware(acq_row.deadline_at) <= grant_now:
                     cancelled_or_expired = True
                     expired_midflight = True
-                else:
-                    await _verify_grant_auth(
-                        session,
-                        principal_id=principal_id,
-                        profile_id=profile_id,
-                        key_id=key_id,
-                        session_id=session_id,
-                        check_now=grant_now,
-                    )
             except AppError as q_exc:
                 grant_now = _now()
                 quota_err = q_exc
 
         inst = BrowserInstance(
             id=pre_instance_id,
-            node_id=locked_node.id,
+            node_id=locked_node_id,
             profile_id=db_profile.id,
             generation=cmd_gen,
             state=InstanceState.READY.value,
@@ -933,49 +1172,82 @@ async def _attempt_allocate_once(
         )
         session.add(inst)
         if db_profile.mode == ProfileMode.PERSISTENT.value and db_profile.home_node_id is None:
-            db_profile.home_node_id = locked_node.id
+            db_profile.home_node_id = locked_node_id
             db_profile.updated_at = grant_now
         if db_res is not None:
             db_res.status = "CONSUMED"
             db_res.instance_id = inst.id
         await session.flush()
 
-        if cancelled_or_expired or quota_err is not None:
-            # Do NOT grant orphan/over-quota/unauthorized lease; clean up ephemeral or leave READY
-            if db_profile.mode == ProfileMode.EPHEMERAL.value:
-                stop_ok = False
-                try:
-                    stop_res = await hub_client.send_command(
-                        locked_node.id,
-                        command_type=MessageType.STOP_BROWSER,
-                        payload=StopBrowserPayload(
-                            instance_id=inst.id,
-                            generation=inst.generation,
-                            reason="cancelled_during_create",
-                            delete_profile_dir=True,
-                        ),
-                        request_id=f"cancel-stop-{inst.id}",
-                        deadline_seconds=10.0,
-                    )
-                    stop_ok = stop_res.ok
-                except AppError:
-                    stop_ok = False
-                if stop_ok:
-                    inst.state = InstanceState.STOPPED.value
-                    inst.stopped_at = datetime.now(UTC)
-                    db_profile.status = ProfileStatus.DELETED.value
-                else:
-                    inst.state = InstanceState.STOPPING.value
-                    inst.cleanup_pending = True
-                    db_profile.status = ProfileStatus.DELETING.value
+        if cancelled_or_expired or quota_err is not None or node_ineligible_midflight:
+            # Do NOT grant orphan/over-quota/unauthorized/draining lease; clean up ephemeral or leave READY.
+            # Commit pending cleanup state FIRST so Node FOR UPDATE lock is released BEFORE awaiting
+            # STOP_BROWSER (otherwise Hub's COMMAND_RESULT epoch check blocks on our Node lock).
+            is_ephemeral = db_profile.mode == ProfileMode.EPHEMERAL.value
+            cleanup_inst_id = inst.id
+            cleanup_inst_gen = inst.generation
+            cleanup_prof_id = db_profile.id
+            if is_ephemeral:
+                inst.state = InstanceState.STOPPING.value
+                inst.cleanup_pending = True
+                db_profile.status = ProfileStatus.DELETING.value
+                db_profile.updated_at = grant_now
             if expired_midflight and acq_row is not None:
                 acq_row.state = AcquisitionState.EXPIRED.value
                 acq_row.error_code = ErrorCode.RESOURCE_EXHAUSTED.value
                 acq_row.error_details = {"reason": "wait_timeout_expired"}
                 acq_row.updated_at = grant_now
             entry["completed"] = True
-            await notify_event(session, "instance_changed", inst.id)
+            await notify_event(session, "instance_changed", cleanup_inst_id)
             await session.commit()
+
+            if is_ephemeral:
+                node_cleanup = await session.get(Node, locked_node_id, populate_existing=True)
+                stop_ok, dir_deleted_ok = await dispatch_stop_and_delete_profile_dir(
+                    hub_client.send_command,
+                    node_id=locked_node_id,
+                    node_protocol_version=(
+                        node_cleanup.protocol_version if node_cleanup is not None else None
+                    ),
+                    instance_id=cleanup_inst_id,
+                    profile_id=cleanup_prof_id,
+                    generation=cleanup_inst_gen,
+                    reason=(
+                        "node_draining_during_create"
+                        if node_ineligible_midflight
+                        else "cancelled_during_create"
+                    ),
+                    request_id=f"cancel-stop-{cleanup_inst_id}",
+                    deadline_seconds=10.0,
+                )
+                if stop_ok:
+                    done_now = datetime.now(UTC)
+                    done_inst = await session.get(
+                        BrowserInstance, cleanup_inst_id, populate_existing=True
+                    )
+                    done_prof = await session.get(
+                        BrowserProfile, cleanup_prof_id, populate_existing=True
+                    )
+                    if done_inst is not None:
+                        done_inst.state = InstanceState.STOPPED.value
+                        done_inst.stopped_at = done_now
+                        done_inst.cleanup_pending = False
+                        done_inst.updated_at = done_now
+                    if done_prof is not None and dir_deleted_ok:
+                        done_prof.status = ProfileStatus.DELETED.value
+                        done_prof.deleted_at = done_now
+                        done_prof.updated_at = done_now
+                    await notify_event(session, "instance_changed", cleanup_inst_id)
+                    await session.commit()
+
+            if node_ineligible_midflight:
+                return (
+                    "retryable_full",
+                    None,
+                    False,
+                    ErrorCode.RESOURCE_EXHAUSTED.value,
+                    {"reason": "node_draining_during_create"},
+                )
             if quota_err is not None:
                 return (
                     "fatal",
@@ -1056,6 +1328,12 @@ async def acquire_browser_lease(
                 f"wait_timeout_seconds must be between 0 and {settings.scheduler.max_queue_wait_seconds}",
             )
 
+        # Capture scalar auth identifiers upfront so any session.rollback() inside
+        # _attempt_allocate_once() never triggers MissingGreenlet on expired ORM objects.
+        principal_id = ctx.principal.id
+        key_id = ctx.key_id
+        session_id = ctx.session_id
+
         project_id: str | None = None
         if profile_id is not None:
             prof = await authorize_profile(session, ctx, profile_id, require_manage=False)
@@ -1066,12 +1344,12 @@ async def acquire_browser_lease(
                 )
             project_id = prof.project_id
 
-        await _check_quotas(session, principal_id=ctx.principal.id, project_id=project_id)
+        await _check_quotas(session, principal_id=principal_id, project_id=project_id)
 
         cur_now = now or datetime.now(UTC)
         status, lease, reused, fail_code, fail_details = await _attempt_allocate_once(
             session,
-            principal_id=ctx.principal.id,
+            principal_id=principal_id,
             profile_id=profile_id,
             project_id=project_id,
             reuse=reuse,
@@ -1080,8 +1358,8 @@ async def acquire_browser_lease(
             hub_client=hub_client,
             request_id=request_id,
             source_ip=source_ip,
-            key_id=ctx.key_id,
-            session_id=ctx.session_id,
+            key_id=key_id,
+            session_id=session_id,
             now=now,
             now_fn=now_fn,
             commit_final=commit_final,
@@ -1095,13 +1373,20 @@ async def acquire_browser_lease(
             )
 
         sync_window = min(float(wait_timeout_seconds), float(settings.scheduler.sync_wait_seconds))
-        if status == "retryable_full" and sync_window > 0:
+        queued_behind = bool(fail_details.pop("queued_behind_waiting", False))
+        if (
+            status == "retryable_full"
+            and sync_window > 0
+            and not (queued_behind and settings.scheduler.queue_when_full)
+        ):
             sync_deadline = asyncio.get_running_loop().time() + sync_window
             while asyncio.get_running_loop().time() < sync_deadline:
+                # End any active DB transaction before sleeping so concurrent release_lease can proceed
+                await session.rollback()
                 await asyncio.sleep(min(0.25, sync_deadline - asyncio.get_running_loop().time()))
                 status, lease, reused, fail_code, fail_details = await _attempt_allocate_once(
                     session,
-                    principal_id=ctx.principal.id,
+                    principal_id=principal_id,
                     profile_id=profile_id,
                     project_id=project_id,
                     reuse=reuse,
@@ -1110,20 +1395,21 @@ async def acquire_browser_lease(
                     hub_client=hub_client,
                     request_id=request_id,
                     source_ip=source_ip,
-                    key_id=ctx.key_id,
-                    session_id=ctx.session_id,
+                    key_id=key_id,
+                    session_id=session_id,
                     now=now,
                     now_fn=now_fn,
                     commit_final=commit_final,
                     created_tracker=created_tracker,
                 )
+                queued_behind = bool(fail_details.pop("queued_behind_waiting", False))
                 if status == "granted" and lease is not None:
                     return AcquireOutcome(
                         status_code=200 if reused else 201,
                         lease=lease,
                         reused=reused,
                     )
-                if status == "fatal":
+                if status == "fatal" or (queued_behind and settings.scheduler.queue_when_full):
                     break
 
         if status == "fatal" or wait_timeout_seconds == 0 or not settings.scheduler.queue_when_full:
@@ -1147,7 +1433,7 @@ async def acquire_browser_lease(
         # Queue asynchronous acquisition request (202 Accepted)
         acq = AcquisitionRequest(
             id=str(uuid.uuid4()),
-            principal_id=ctx.principal.id,
+            principal_id=principal_id,
             profile_id=profile_id,
             request_json={
                 "profile_id": profile_id,
@@ -1156,8 +1442,8 @@ async def acquire_browser_lease(
                 "node_tags": node_tags,
                 "browser": browser,
                 "request_id": request_id,
-                "key_id": ctx.key_id,
-                "session_id": ctx.session_id,
+                "key_id": key_id,
+                "session_id": session_id,
             },
             state=AcquisitionState.WAITING.value,
             deadline_at=cur_now + timedelta(seconds=wait_timeout_seconds),
@@ -1204,19 +1490,23 @@ async def dispatch_waiting_acquisitions(
     stats["expired"] = int(exp_res.rowcount or 0)
     await session.commit()
 
-    # 2) FIFO dispatch remaining WAITING requests
-    waiting_rows = (
-        await session.execute(
-            select(AcquisitionRequest)
-            .where(AcquisitionRequest.state == AcquisitionState.WAITING.value)
-            .order_by(AcquisitionRequest.created_at.asc())
+    # 2) FIFO dispatch remaining WAITING requests (fetch scalar IDs so rollbacks never expire them)
+    waiting_ids = list(
+        (
+            await session.execute(
+                select(AcquisitionRequest.id)
+                .where(AcquisitionRequest.state == AcquisitionState.WAITING.value)
+                .order_by(AcquisitionRequest.created_at.asc())
+            )
         )
-    ).scalars().all()
+        .scalars()
+        .all()
+    )
 
-    for acq in waiting_rows:
+    for req_id in waiting_ids:
         # Refresh to confirm not concurrently cancelled, using live clock per request
         loop_now = _now()
-        req_row = await session.get(AcquisitionRequest, acq.id)
+        req_row = await session.get(AcquisitionRequest, req_id, populate_existing=True)
         if req_row is None or req_row.state != AcquisitionState.WAITING.value:
             continue
         if _aware(req_row.deadline_at) <= loop_now:
@@ -1228,26 +1518,31 @@ async def dispatch_waiting_acquisitions(
             await session.commit()
             continue
 
+        req_principal_id = req_row.principal_id
+        req_profile_id = req_row.profile_id
         req_data = dict(req_row.request_json or {})
+        req_project_id = req_data.get("project_id")
         key_id_val = req_data.get("key_id") if isinstance(req_data.get("key_id"), str) else None
         session_id_val = (
             req_data.get("session_id") if isinstance(req_data.get("session_id"), str) else None
         )
 
-        # Re-verify principal status, originating credential, and profile ACL before allocation
+        # Pre-check principal status, originating credential, and profile ACL WITHOUT holding
+        # FOR UPDATE locks so queued dispatch never inverts lock order against sync scheduling.
         try:
             await _verify_grant_auth(
                 session,
-                principal_id=req_row.principal_id,
-                profile_id=req_row.profile_id,
+                principal_id=req_principal_id,
+                profile_id=req_profile_id,
                 key_id=key_id_val,
                 session_id=session_id_val,
                 check_now=loop_now,
+                lock=False,
             )
             await _check_quotas(
                 session,
-                principal_id=req_row.principal_id,
-                project_id=req_data.get("project_id"),
+                principal_id=req_principal_id,
+                project_id=req_project_id,
             )
         except AppError as auth_or_q_exc:
             req_row.state = AcquisitionState.FAILED.value
@@ -1260,21 +1555,21 @@ async def dispatch_waiting_acquisitions(
 
         status, lease, _reused, fail_code, fail_details = await _attempt_allocate_once(
             session,
-            principal_id=req_row.principal_id,
-            profile_id=req_row.profile_id,
-            project_id=req_data.get("project_id"),
+            principal_id=req_principal_id,
+            profile_id=req_profile_id,
+            project_id=req_project_id,
             reuse=bool(req_data.get("reuse", True)),
             required_tags=list(req_data.get("node_tags") or []),
             settings=settings,
             hub_client=hub_client,
-            request_id=str(req_data.get("request_id") or req_row.id),
-            acquisition_request_id=req_row.id,
+            request_id=str(req_data.get("request_id") or req_id),
+            acquisition_request_id=req_id,
             key_id=key_id_val,
             session_id=session_id_val,
             now=now,
             now_fn=(None if now is not None else _now),
         )
-        refreshed = await session.get(AcquisitionRequest, req_row.id)
+        refreshed = await session.get(AcquisitionRequest, req_id, populate_existing=True)
         if refreshed is None or refreshed.state == AcquisitionState.CANCELLED.value:
             continue
         if refreshed.state == AcquisitionState.FULFILLED.value:
@@ -1285,7 +1580,7 @@ async def dispatch_waiting_acquisitions(
             refreshed.state = AcquisitionState.FAILED.value
             refreshed.error_code = fail_code
             refreshed.error_details = fail_details
-            refreshed.updated_at = cur_now
+            refreshed.updated_at = _now()
             stats["failed"] += 1
             await session.commit()
     return stats

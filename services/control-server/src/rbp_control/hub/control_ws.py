@@ -31,8 +31,10 @@ from rbp_protocol import (
 )
 from sqlalchemy import select, update
 
+from rbp_control.auth.keys import hash_secret
 from rbp_control.config import ControlSettings
 from rbp_control.db.models import BrowserInstance, Lease
+from rbp_control.errors import AppError
 from rbp_control.events import notify_event
 from rbp_control.hub.registry import NodeConnectionRegistry
 from rbp_control.internal_auth import require_internal_token
@@ -48,6 +50,7 @@ from rbp_control.nodes.service import (
     reconcile_node_snapshot,
     rotate_node_credential,
     update_node_heartbeat,
+    verify_node_connection_active,
 )
 
 log = structlog.get_logger("rbp_control.hub.control_ws")
@@ -104,6 +107,7 @@ async def _dispatch_orphan_stops(
                 command_type=MessageType.STOP_BROWSER,
                 payload=StopBrowserPayload(
                     instance_id=orphan.instance_id,
+                    profile_id=orphan.profile_id,
                     generation=orphan.generation,
                     reason="orphan_reconciliation",
                     delete_profile_dir=orphan.delete_profile_dir,
@@ -135,6 +139,7 @@ async def node_control_websocket(websocket: WebSocket) -> None:
         return
 
     token = auth_hdr.removeprefix("Bearer ").strip()
+    auth_cred_hash = hash_secret(cfg.auth.server_pepper, token)
     async with factory() as session:
         node, fail_reason = await authenticate_node_credential(
             session,
@@ -156,6 +161,8 @@ async def node_control_websocket(websocket: WebSocket) -> None:
     orphan_tasks: list[asyncio.Task[None]] = []
     bg_tasks: set[asyncio.Task[None]] = set()
     inst_locks: dict[str, asyncio.Lock] = {}
+    rotate_lock = asyncio.Lock()
+    active_cred_hash = auth_cred_hash
 
     def _spawn_bg(coro: Any, *, name: str) -> None:
         task = asyncio.create_task(coro, name=name)
@@ -208,15 +215,22 @@ async def node_control_websocket(websocket: WebSocket) -> None:
             await websocket.close(code=1008, reason="handshake_incomplete")
             return
 
-        async with factory() as session:
-            updated_node = await begin_node_connection(
-                session,
-                node_id=node_id,
-                hello=hello_payload,
-                now=registry.clock(),
-            )
-            epoch = updated_node.connection_epoch
-            await session.commit()
+        try:
+            async with factory() as session:
+                updated_node = await begin_node_connection(
+                    session,
+                    node_id=node_id,
+                    hello=hello_payload,
+                    credential_hash=auth_cred_hash,
+                    now=registry.clock(),
+                )
+                epoch = updated_node.connection_epoch
+                await session.commit()
+        except AppError as exc:
+            CONTROL_AUTH_FAILURES.labels(reason=exc.message).inc()
+            log.warning("control_handshake_auth_rejected", node_id=node_id, reason=exc.message)
+            await websocket.close(code=4401, reason=exc.message)
+            return
 
         conn = await registry.register(
             node_id=node_id,
@@ -224,6 +238,23 @@ async def node_control_websocket(websocket: WebSocket) -> None:
             websocket=websocket,
         )
         registered = True
+
+        # Re-verify epoch & credential AFTER registering in hub registry so a revocation
+        # committed between begin_node_connection() and register() cannot slip through.
+        try:
+            async with factory() as session:
+                await verify_node_connection_active(
+                    session,
+                    node_id=node_id,
+                    expected_connection_epoch=epoch,
+                    credential_hash=active_cred_hash,
+                    now=registry.clock(),
+                )
+        except AppError as exc:
+            CONTROL_AUTH_FAILURES.labels(reason=exc.message).inc()
+            log.warning("control_post_register_auth_rejected", node_id=node_id, reason=exc.message)
+            await websocket.close(code=4401, reason=exc.message)
+            return
 
         # 2) Send NODE_WELCOME
         welcome = build_envelope(
@@ -286,15 +317,23 @@ async def node_control_websocket(websocket: WebSocket) -> None:
             await websocket.close(code=1008, reason="handshake_incomplete")
             return
 
-        async with factory() as session:
-            ack_payload, orphans = await reconcile_node_snapshot(
-                session,
-                node_id=node_id,
-                snapshot=snap_payload,
-                request_id=snap_env.request_id,
-                now=registry.clock(),
-            )
-            await session.commit()
+        try:
+            async with factory() as session:
+                ack_payload, orphans = await reconcile_node_snapshot(
+                    session,
+                    node_id=node_id,
+                    snapshot=snap_payload,
+                    request_id=snap_env.request_id,
+                    expected_connection_epoch=epoch,
+                    credential_hash=active_cred_hash,
+                    now=registry.clock(),
+                )
+                await session.commit()
+        except AppError as exc:
+            CONTROL_AUTH_FAILURES.labels(reason=exc.message).inc()
+            log.warning("control_snapshot_auth_rejected", node_id=node_id, reason=exc.message)
+            await websocket.close(code=4401, reason=exc.message)
+            return
 
         registry.touch_heartbeat(node_id, epoch)
         ack_env = build_envelope(
@@ -335,7 +374,6 @@ async def node_control_websocket(websocket: WebSocket) -> None:
                 continue
 
             if env.type == MessageType.HEARTBEAT and isinstance(typed, HeartbeatPayload):
-                registry.touch_heartbeat(node_id, epoch)
 
                 async def _handle_hb(
                     hb_payload: HeartbeatPayload = typed,
@@ -343,13 +381,31 @@ async def node_control_websocket(websocket: WebSocket) -> None:
                 ) -> None:
                     try:
                         async with factory() as session:
-                            await update_node_heartbeat(
+                            hb_node = await update_node_heartbeat(
                                 session,
                                 node_id=node_id,
                                 payload=hb_payload,
+                                expected_connection_epoch=epoch,
+                                credential_hash=active_cred_hash,
                                 now=registry.clock(),
                             )
                             await session.commit()
+                        if hb_node is None:
+                            log.warning(
+                                "control_heartbeat_rejected_stale_epoch",
+                                node_id=node_id,
+                                connection_epoch=epoch,
+                            )
+                            await registry.unregister(
+                                node_id,
+                                epoch,
+                                mark_degraded=False,
+                                reason="connection_epoch_superseded",
+                            )
+                            with contextlib.suppress(Exception):
+                                await websocket.close(code=4401, reason="connection_epoch_superseded")
+                            return
+                        registry.touch_heartbeat(node_id, epoch)
                         hb_ack = build_envelope(
                             MessageType.HEARTBEAT_ACK,
                             node_id=node_id,
@@ -366,29 +422,79 @@ async def node_control_websocket(websocket: WebSocket) -> None:
                 _spawn_bg(_handle_hb(), name=f"hb-{node_id}")
 
             elif env.type == MessageType.COMMAND_RESULT and isinstance(typed, CommandResultPayload):
-                registry.resolve_command(
-                    node_id=node_id,
-                    connection_epoch=epoch,
-                    request_id=env.request_id,
-                    result=typed,
-                )
+
+                async def _handle_cmd_result(
+                    req_id: str = env.request_id,
+                    res_payload: CommandResultPayload = typed,
+                ) -> None:
+                    try:
+                        async with factory() as session:
+                            await verify_node_connection_active(
+                                session,
+                                node_id=node_id,
+                                expected_connection_epoch=epoch,
+                                credential_hash=active_cred_hash,
+                                now=registry.clock(),
+                            )
+                    except asyncio.CancelledError:
+                        raise
+                    except AppError as exc:
+                        log.warning(
+                            "control_command_result_rejected_stale_epoch",
+                            node_id=node_id,
+                            connection_epoch=epoch,
+                            request_id=req_id,
+                            reason=exc.message,
+                        )
+                        await registry.unregister(
+                            node_id,
+                            epoch,
+                            mark_degraded=False,
+                            reason=exc.message,
+                        )
+                        with contextlib.suppress(Exception):
+                            await websocket.close(code=4401, reason=exc.message)
+                        return
+                    except Exception as exc:
+                        log.warning(
+                            "control_command_result_verify_failed",
+                            node_id=node_id,
+                            request_id=req_id,
+                            error=str(exc),
+                        )
+                        return
+                    registry.resolve_command(
+                        node_id=node_id,
+                        connection_epoch=epoch,
+                        request_id=req_id,
+                        result=res_payload,
+                    )
+
+                _spawn_bg(_handle_cmd_result(), name=f"cmd-res-{node_id}")
 
             elif env.type == MessageType.ROTATE_CREDENTIAL and isinstance(typed, RotateCredentialPayload):
 
                 async def _handle_rotate(req_id: str | None = env.request_id) -> None:
+                    nonlocal active_cred_hash
                     try:
-                        async with factory() as session:
-                            _, new_plaintext, grace_until = await rotate_node_credential(
-                                session,
-                                node_id=node_id,
-                                pepper=cfg.auth.server_pepper,
-                                ttl_days=cfg.node.credential_ttl_days,
-                                grace_seconds=cfg.node.credential_rotation_grace_seconds,
-                                request_id=req_id,
-                                now=registry.clock(),
-                            )
-                            expires_at = registry.clock() + timedelta(days=cfg.node.credential_ttl_days)
-                            await session.commit()
+                        async with rotate_lock:
+                            async with factory() as session:
+                                new_cred, new_plaintext, grace_until = await rotate_node_credential(
+                                    session,
+                                    node_id=node_id,
+                                    pepper=cfg.auth.server_pepper,
+                                    ttl_days=cfg.node.credential_ttl_days,
+                                    grace_seconds=cfg.node.credential_rotation_grace_seconds,
+                                    request_id=req_id or "rotate",
+                                    initiating_credential_hash=active_cred_hash,
+                                    expected_connection_epoch=epoch,
+                                    now=registry.clock(),
+                                )
+                                expires_at = registry.clock() + timedelta(
+                                    days=cfg.node.credential_ttl_days
+                                )
+                                await session.commit()
+                            active_cred_hash = new_cred.secret_hash
                         rot_reply = build_envelope(
                             MessageType.COMMAND_RESULT,
                             node_id=node_id,
@@ -407,6 +513,21 @@ async def node_control_websocket(websocket: WebSocket) -> None:
                         await conn.send_envelope(rot_reply)
                     except asyncio.CancelledError:
                         raise
+                    except AppError as exc:
+                        log.warning(
+                            "control_rotate_rejected",
+                            node_id=node_id,
+                            code=exc.code.value,
+                            error=exc.message,
+                        )
+                        await registry.unregister(
+                            node_id,
+                            epoch,
+                            mark_degraded=False,
+                            reason=exc.message,
+                        )
+                        with contextlib.suppress(Exception):
+                            await websocket.close(code=4401, reason=exc.message)
                     except Exception as exc:
                         log.warning("control_rotate_handler_failed", node_id=node_id, error=str(exc))
 
@@ -420,6 +541,32 @@ async def node_control_websocket(websocket: WebSocket) -> None:
                         async with lock:
                             cur_t = registry.clock()
                             async with factory() as session:
+                                try:
+                                    await verify_node_connection_active(
+                                        session,
+                                        node_id=node_id,
+                                        expected_connection_epoch=epoch,
+                                        credential_hash=active_cred_hash,
+                                        now=cur_t,
+                                    )
+                                except AppError as exc:
+                                    await session.rollback()
+                                    log.warning(
+                                        "control_instance_event_rejected_stale_epoch",
+                                        node_id=node_id,
+                                        connection_epoch=epoch,
+                                        instance_id=ev_payload.instance_id,
+                                        reason=exc.message,
+                                    )
+                                    await registry.unregister(
+                                        node_id,
+                                        epoch,
+                                        mark_degraded=False,
+                                        reason=exc.message,
+                                    )
+                                    with contextlib.suppress(Exception):
+                                        await websocket.close(code=4401, reason=exc.message)
+                                    return
                                 values: dict[str, Any] = {
                                     "state": ev_payload.state.value,
                                     "updated_at": cur_t,
@@ -485,22 +632,68 @@ async def node_control_websocket(websocket: WebSocket) -> None:
                 _spawn_bg(_handle_inst_event(), name=f"inst-ev-{typed.instance_id}")
 
             elif env.type == MessageType.ERROR and isinstance(typed, ErrorPayload):
-                registry.resolve_command(
-                    node_id=node_id,
-                    connection_epoch=epoch,
-                    request_id=env.request_id,
-                    result=CommandResultPayload(
-                        ok=False,
-                        command_type=MessageType.ERROR,
-                        error_code=typed.code,
-                        error_message=typed.message,
-                    ),
-                )
+
+                async def _handle_err_result(
+                    req_id: str = env.request_id,
+                    err_payload: ErrorPayload = typed,
+                ) -> None:
+                    try:
+                        async with factory() as session:
+                            await verify_node_connection_active(
+                                session,
+                                node_id=node_id,
+                                expected_connection_epoch=epoch,
+                                credential_hash=active_cred_hash,
+                                now=registry.clock(),
+                            )
+                    except asyncio.CancelledError:
+                        raise
+                    except AppError as exc:
+                        log.warning(
+                            "control_error_rejected_stale_epoch",
+                            node_id=node_id,
+                            connection_epoch=epoch,
+                            request_id=req_id,
+                            reason=exc.message,
+                        )
+                        await registry.unregister(
+                            node_id,
+                            epoch,
+                            mark_degraded=False,
+                            reason=exc.message,
+                        )
+                        with contextlib.suppress(Exception):
+                            await websocket.close(code=4401, reason=exc.message)
+                        return
+                    except Exception as exc:
+                        log.warning(
+                            "control_error_verify_failed",
+                            node_id=node_id,
+                            request_id=req_id,
+                            error=str(exc),
+                        )
+                        return
+                    registry.resolve_command(
+                        node_id=node_id,
+                        connection_epoch=epoch,
+                        request_id=req_id,
+                        result=CommandResultPayload(
+                            ok=False,
+                            command_type=MessageType.ERROR,
+                            error_code=err_payload.code,
+                            error_message=err_payload.message,
+                        ),
+                    )
+
+                _spawn_bg(_handle_err_result(), name=f"cmd-err-{node_id}")
 
     except WebSocketDisconnect:
         pass
     finally:
         for task in orphan_tasks:
+            if not task.done():
+                task.cancel()
+        for task in list(bg_tasks):
             if not task.done():
                 task.cancel()
         if bg_tasks:

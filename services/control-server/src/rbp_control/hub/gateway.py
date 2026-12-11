@@ -24,7 +24,6 @@ from rbp_protocol import (
     NodeState,
     OpenTunnelPayload,
     ProfileMode,
-    StopBrowserPayload,
     build_envelope,
 )
 from sqlalchemy import select, update
@@ -45,7 +44,11 @@ from rbp_control.errors import AppError
 from rbp_control.events import PgEventListener
 from rbp_control.hub.registry import NodeConnectionRegistry
 from rbp_control.internal_auth import require_internal_token
-from rbp_control.leases.service import complete_lease_fencing
+from rbp_control.leases.service import (
+    complete_lease_fencing,
+    dispatch_stop_and_delete_profile_dir,
+    is_lease_connectable,
+)
 from rbp_control.metrics import (
     CDP_ABNORMAL_DISCONNECTS_TOTAL,
     TUNNEL_BYTES_TOTAL,
@@ -489,7 +492,11 @@ async def cdp_client_connect(websocket: WebSocket) -> None:
         inst = await session.get(BrowserInstance, consumed.instance_id)
         if (
             lease is None
-            or lease.state not in {LeaseState.ACTIVE.value, LeaseState.GRACE.value}
+            or not is_lease_connectable(
+                lease,
+                now=now,
+                reconnect_grace_seconds=cfg.lease.reconnect_grace_seconds,
+            )
             or lease.lease_epoch != consumed.lease_epoch
             or principal is None
             or principal.status != "ACTIVE"
@@ -770,7 +777,11 @@ async def node_data_tunnel_websocket(websocket: WebSocket) -> None:
         lease = await session.get(Lease, tun_row.lease_id)
         if (
             lease is None
-            or lease.state not in {LeaseState.ACTIVE.value, LeaseState.GRACE.value}
+            or not is_lease_connectable(
+                lease,
+                now=datetime.now(UTC),
+                reconnect_grace_seconds=cfg.lease.reconnect_grace_seconds,
+            )
             or lease.lease_epoch != tun_row.lease_epoch
         ):
             await websocket.close(code=4403, reason="stale_lease_or_epoch")
@@ -909,9 +920,34 @@ async def _reconcile_hub_tunnels_locked(
         )
     for lid in pending_ids:
         async with session_factory() as tx:
+            peek_row = (
+                await tx.execute(
+                    select(Lease.instance_id, Lease.node_id, Lease.state).where(Lease.id == lid)
+                )
+            ).one_or_none()
+            if (
+                peek_row is None
+                or peek_row[2] not in {LeaseState.RELEASING.value, LeaseState.REVOKING.value}
+                or registry.get(peek_row[1]) is None
+            ):
+                continue
+            # Lock BrowserInstance BEFORE Lease to match reconcile_node_snapshot lock order
+            inst = (
+                await tx.execute(
+                    select(BrowserInstance)
+                    .where(BrowserInstance.id == peek_row[0])
+                    .with_for_update(skip_locked=True)
+                    .execution_options(populate_existing=True)
+                )
+            ).scalar_one_or_none()
+            if inst is None:
+                continue
             lease = (
                 await tx.execute(
-                    select(Lease).where(Lease.id == lid).with_for_update(skip_locked=True)
+                    select(Lease)
+                    .where(Lease.id == lid)
+                    .with_for_update(skip_locked=True)
+                    .execution_options(populate_existing=True)
                 )
             ).scalar_one_or_none()
             if (
@@ -931,36 +967,42 @@ async def _reconcile_hub_tunnels_locked(
                 session_factory=session_factory,
             )
             if res_f["fenced"]:
-                inst = await tx.get(BrowserInstance, lease.instance_id)
-                profile = await tx.get(BrowserProfile, lease.profile_id)
-                if inst is not None:
-                    inst.fenced_epoch = max(inst.fenced_epoch, lease.lease_epoch)
-                    if (
-                        inst.state != InstanceState.STOPPED.value
-                        and profile is not None
-                        and profile.mode == ProfileMode.EPHEMERAL.value
-                    ):
-                        stop_ok = False
-                        with contextlib.suppress(Exception):
-                            stop_res = await registry.send_command(
-                                node_id=lease.node_id,
-                                command_type=MessageType.STOP_BROWSER,
-                                payload=StopBrowserPayload(
-                                    instance_id=inst.id,
-                                    generation=inst.generation,
-                                    reason="ephemeral_lease_ended",
-                                    delete_profile_dir=True,
-                                ),
-                                request_id=f"hub-stop-eph-{lid}-{uuid.uuid4().hex[:8]}",
-                                deadline_seconds=20.0,
-                            )
-                            stop_ok = stop_res.ok
-                        if stop_ok:
-                            now = datetime.now(UTC)
-                            inst.state = InstanceState.STOPPED.value
-                            inst.stopped_at = now
-                            inst.updated_at = now
-                await complete_lease_fencing(tx, lease_id=lid, hub_client=None)
+                profile = await tx.get(BrowserProfile, lease.profile_id, populate_existing=True)
+                node_row = await tx.get(Node, lease.node_id, populate_existing=True)
+                stop_ok = False
+                dir_deleted_ok = False
+                inst.fenced_epoch = max(inst.fenced_epoch, lease.lease_epoch)
+                if (
+                    inst.state != InstanceState.STOPPED.value
+                    and profile is not None
+                    and profile.mode == ProfileMode.EPHEMERAL.value
+                ):
+                    stop_ok, dir_deleted_ok = await dispatch_stop_and_delete_profile_dir(
+                        registry.send_command,
+                        node_id=lease.node_id,
+                        node_protocol_version=(
+                            node_row.protocol_version if node_row is not None else None
+                        ),
+                        instance_id=inst.id,
+                        profile_id=lease.profile_id,
+                        generation=inst.generation,
+                        reason="ephemeral_lease_ended",
+                        request_id=f"hub-stop-eph-{lid}-{uuid.uuid4().hex[:8]}",
+                        deadline_seconds=20.0,
+                    )
+                    if stop_ok:
+                        now = datetime.now(UTC)
+                        inst.state = InstanceState.STOPPED.value
+                        inst.stopped_at = now
+                        inst.cleanup_pending = False
+                        inst.updated_at = now
+                await complete_lease_fencing(
+                    tx,
+                    lease_id=lid,
+                    hub_client=None,
+                    ephemeral_stop_confirmed=stop_ok,
+                    ephemeral_dir_deleted_confirmed=dir_deleted_ok,
+                )
                 await tx.commit()
     return closed_count
 

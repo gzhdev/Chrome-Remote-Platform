@@ -1,6 +1,252 @@
 # RBP v1 平台审查结果
 
-## 第二十轮审查（最新复审）
+## 第三十二轮审查（最新复审）
+
+复审了提交 `5e8a212` 上当前工作区针对第三十一轮的修复。第三十一轮的 DNS 回调死锁、首次重试和默认查询参数用例均已通过。本轮发现 3 项 P2，均已在本地复现。
+
+### P2
+
+- **两次超时仍可让 DNS 恢复后的轮询失败。** 两条旧解析会继续占用线程池。即使 DNS 已恢复，第三次截图也发不出元数据 GET。现有回归测试在第三次请求前主动放行了旧解析，因此没有覆盖这个场景。 [DNS 线程池](../../../packages/rbp-sdk/src/rbp_sdk/sync_client.py#L207) · [回归用例](../../../packages/rbp-sdk/tests/test_sdk.py#L1717)
+- **一个轮询超时会连带取消另一个仍有时间预算的轮询。** 当共享的 DNS 查询仍在队列中，首个轮询超时会取消底层 `Future`，取消随后传给其他等待者。实测线程恢复空闲后，较长时限的轮询也没能继续。应分别管理每个等待者的取消状态。 [DNS 结果转发](../../../packages/rbp-sdk/src/rbp_sdk/sync_client.py#L321)
+- **轮询收到的 `Set-Cookie` 没有传回原客户端。** 异步轮询会复制原客户端的 Cookie，但响应只更新副本，图片下载仍用原客户端。实测元数据已返回 `COMPLETED`，下载却因缺少新 Cookie 返回 403。同一服务使用共享同步客户端时下载成功。 [轮询客户端](../../../packages/rbp-sdk/src/rbp_sdk/sync_client.py#L545) · [图片下载](../../../packages/rbp-sdk/src/rbp_sdk/sync_client.py#L978)
+
+### 审查验证结果
+
+- 协议、SDK 和控制端测试共 242 项通过。本轮未运行两项真实 Chrome 端到端用例。
+- Ruff、mypy 和 `git diff --check` 均通过。
+
+## 第三十一轮审查
+
+复审了提交 `5e8a212` 上当前工作区针对第三十轮的修复。本轮发现 1 项 P1 和 2 项 P2，均已在本地复现。**建议先修复 DNS 死锁再合入。**
+
+### P1
+
+- **DNS 合并可能让截图轮询和 `RbpClient.close()` 永久阻塞。** 代码持有条件锁时注册完成回调。如果 DNS 恰好在状态检查和注册之间完成，回调会立即在当前线程执行，并试图再次获取同一把锁。控制线程顺序后，已复现第二次轮询提交和客户端关闭同时卡住。应在释放锁后注册可能同步执行的回调。 [DNS 回调注册](../../../packages/rbp-sdk/src/rbp_sdk/sync_client.py#L279)
+
+### P2
+
+- **DNS 恢复后的第一次重试仍会超时。** 首次轮询超时后，底层解析仍在运行。下一次轮询会复用这次旧解析，即使另一个线程空闲。实测 DNS 恢复后，第二次截图没有发出元数据 GET，第三次启动新的解析后才成功。应避免让新请求继续等待已经超出上次轮询时限的解析。 [DNS 复用](../../../packages/rbp-sdk/src/rbp_sdk/sync_client.py#L279)
+- **截图轮询丢失调用方配置的查询参数。** 直接传给 `BrowserSession` 的 HTTPX 客户端可以配置默认 `params`，但轮询新建的异步客户端没有继承它们。实测截图 POST 携带 `tenant=alpha` 并成功，随后元数据 GET 丢失该参数并收到 404。应保留原客户端的请求配置。 [轮询客户端构造](../../../packages/rbp-sdk/src/rbp_sdk/sync_client.py#L516)
+
+### 审查验证结果
+
+- 协议、SDK 和控制端测试共 241 项通过，Worker 停止相关测试 6 项通过。本轮未运行两项真实 Chrome 端到端用例。
+- 真实 HTTP/2 本地验证通过。慢轮询超时后，另一条连接上的轮询正常完成。
+- Ruff、mypy 和 `git diff --check` 均通过。
+
+## 第三十轮审查
+
+复审了提交 `5e8a212` 上当前工作区针对第二十九轮的修复。本轮发现 1 项 P1 和 3 项 P2，均已在本地复现。**建议先修复旧 Worker 兼容路径的目录误删问题再合入。**
+
+### P1
+
+- **混合版本部署仍可能删除正在使用的 Profile。** 控制端对 1.0 Worker 将 `profile_id` 当作 `instance_id` 发送。旧 Worker 查不到对应实例时，会直接删除目录，跳过本地 Profile 锁检查。用 `5e8a212` 的 Worker 验证时，另一个持锁实例仍显示 `READY`，目录却已被删除。无法确认 Worker 会检查本地锁时，应保留待清理状态。 [兼容清理分支](../../../services/control-server/src/rbp_control/leases/service.py#L78)
+
+### P2
+
+- **创建取消时，旧 Worker 的停止回执仍可能被当作目录删除成功。** 调度器传入 `allow_legacy_instance_stop_confirm=True`。旧 Worker 缺少实例记录时会返回停止成功，但实际 Profile 目录仍在。实测该分支仍确认目录已删除，导致后续清理被跳过。应在收到目录删除确认前保留 `DELETING`。 [调度清理](../../../services/control-server/src/rbp_control/scheduling/service.py#L1206) · [回执判定](../../../services/control-server/src/rbp_control/leases/service.py#L147)
+- **取消一次截图轮询会中断同一 HTTP/2 连接上的其他请求。** 超时处理找到带标记的请求后关闭整条连接。用同一连接上的两个 HTTP/2 流验证时，慢轮询超时使原本能完成的另一个请求收到 `ReadError`。取消应只作用于目标流，或将轮询放在独立连接上。 [连接关闭逻辑](../../../packages/rbp-sdk/src/rbp_sdk/sync_client.py#L78)
+- **显式 `HTTPTransport` 的慢 DNS 仍会耗尽轮询线程。** DNS 尚未返回时，连接对象还没有可关闭的套接字。两次轮询超时后，两个线程仍被占用。实测 DNS 恢复后发起的第三次截图连元数据 GET 都没发出。连接建立阶段也需要纳入取消设计。 [超时取消](../../../packages/rbp-sdk/src/rbp_sdk/sync_client.py#L508)
+
+### 审查验证结果
+
+- 协议、SDK 和控制端测试共 239 项通过，Worker 停止相关测试 6 项通过。本轮未运行两项真实 Chrome 端到端用例。
+- Ruff、mypy 和 `git diff --check` 均通过。
+
+## 第二十九轮审查
+
+复审了提交 `5e8a212` 上当前工作区针对第二十八轮的修复。本轮发现 1 项 P1 和 3 项 P2，均已在本地复现。**建议先修复目录误删再合入。**
+
+### P1
+
+- **清理旧实例时可能删掉另一实例正在使用的 Profile。** Worker 找不到命令中的 `instance_id` 时，会直接按 `profile_id` 删除目录。实测即使另一个 `READY` 实例持有该 Profile 的本地锁，目录仍被删除，实例仍显示为 `READY`。应在删除前检查 Profile 锁，并与同一 Profile 的实例启动互斥。 [Worker 停止逻辑](../../../services/windows-worker/src/rbp_worker/instance_manager.py#L1225)
+
+### P2
+
+- **新控制端搭配旧 Worker 时，目录仍可能被误报为已删除。** 旧 Worker 会忽略新增的 `profile_id`。历史实例记录缺失时，它仍按 `instance_id` 查找目录并返回成功。用 `5e8a212` 的协议解析器和 Worker 验证后，实际 Profile 目录仍在。控制端应根据 Worker 能力选择清理方式，并在无法确认目录已删除时保留 `DELETING`。 [清理命令](../../../services/control-server/src/rbp_control/leases/service.py#L850) · [协议兼容规则](../../../packages/rbp-protocol/src/rbp_protocol/messages.py#L21)
+- **同步 transport 的超时请求仍会占满轮询线程。** 调用方按时收到超时，但已开始的同步 I/O 会继续运行。实测两次慢响应超时后，第三次截图未能发出元数据 GET，即使服务端已能正常响应。应让可取消的 transport 在超时时中断底层请求，并明确不可取消的 transport 会继续占用线程。 [同步轮询执行](../../../packages/rbp-sdk/src/rbp_sdk/sync_client.py#L424) · [超时处理](../../../packages/rbp-sdk/src/rbp_sdk/sync_client.py#L454)
+- **直接构造公开的 `BrowserSession` 仍会绕过总时限。** 这条路径在完整 GET 返回后才检查截止时间。实测配置为 160 ms 的轮询在约 507 ms 后才报超时。应让直接构造的会话采用相同的轮询时限。 [会话轮询](../../../packages/rbp-sdk/src/rbp_sdk/sync_client.py#L609)
+
+### 审查验证结果
+
+- 协议、SDK 和控制端测试共 237 项通过，Worker 停止相关测试 5 项通过。本轮排除了两项真实 Chrome 端到端用例。
+- Ruff、mypy 和 `git diff --check` 均通过。
+
+## 第二十八轮审查
+
+复审了提交 `5e8a212` 上当前工作区针对第二十七轮的修复。第二十七轮新增的回归用例全部通过。本轮发现 3 项 P2，均已在本地复现。
+
+### P2
+
+- **Profile 目录仍存在时，中央可能标记为 `DELETED`。** 如果 Worker 的本地实例记录丢失，清理扫描仍发送历史 `instance_id`。Worker 找不到这条记录时，会按该 ID 删除目录并返回成功，而实际目录以 `profile_id` 命名。用真实 Worker 停止逻辑验证后，中央状态已变为 `DELETED`，原目录仍在。目录清理命令应显式传递 `profile_id`。 [清理扫描](../../../services/control-server/src/rbp_control/leases/service.py#L847) · [Worker 停止逻辑](../../../services/windows-worker/src/rbp_worker/instance_manager.py#L1223)
+- **显式传入同步 HTTP transport 时，截图仍可超出总时限。** 这条路径要等 `stream()` 收齐响应头才检查截止时间。使用 `httpx.HTTPTransport()` 连接缓慢发送响应头的本地服务时，设定为 200 ms 的轮询在约 561 ms 后才返回超时。应让这条路径遵守相同的轮询截止时间。 [同步 transport 轮询](../../../packages/rbp-sdk/src/rbp_sdk/sync_client.py#L328)
+- **关闭客户端与任务入队并发时，轮询可能一直等到超时。** 提交在释放状态锁后才入队，关闭操作可抢先让全部线程退出。剩下的 `Future` 既未完成也未取消。控制并发顺序后，调用方在 `close()` 返回后仍等了约 655 ms，直到轮询自身超时。应让关闭判定和入队保持原子性，并在关闭时取消尚未执行的任务。 [任务提交](../../../packages/rbp-sdk/src/rbp_sdk/sync_client.py#L116) · [线程池关闭](../../../packages/rbp-sdk/src/rbp_sdk/sync_client.py#L143)
+
+### 审查验证结果
+
+- 协议、SDK 和控制端测试共 235 项通过，本轮排除两项真实 Chrome 端到端用例。
+- Ruff、mypy 和 `git diff --check` 均通过。
+
+## 第二十七轮审查
+
+复审了提交 `5e8a212` 上当前工作区针对第二十六轮的修复。本轮发现 3 项 P2，均已在本地复现。
+
+### P2
+
+- **Profile 可能一直停在 `DELETING`。** Worker 已上报 `STOPPED` 时，如果重启流程没收到停止命令的回执，仍会把实例的 `cleanup_pending` 设为 `True`。随后删除 Profile 时，清理扫描跳过 `STOPPED` 实例，又因 `cleanup_pending` 阻止目录清理。实测节点恢复在线后，两轮扫描都没有发送清理命令。应保留已确认的停止状态，并让目录清理可以独立重试。 [重启错误处理](../../../services/control-server/src/rbp_control/instances/router.py#L424) · [清理扫描](../../../services/control-server/src/rbp_control/leases/service.py#L799)
+- **同步截图轮询仍可能在截止后发出请求。** 代码先计算剩余时间，再同步创建 `AsyncClient`，随后用初始化前的预算发起 GET。模拟证书上下文初始化变慢时，200 ms 的轮询在约 449 ms 后才报超时，并且已发出 GET。应在发请求前重算预算，并让总时限覆盖客户端初始化。 [同步轮询](../../../packages/rbp-sdk/src/rbp_sdk/sync_client.py#L195)
+- **慢 DNS 仍会拖延 Python 进程退出。** `RbpClient.close()` 可以先返回，但 `ThreadPoolExecutor` 的解析线程仍会在解释器退出时被等待。独立进程中，客户端约 0.27 s 关闭，退出处理直到 DNS 在约 1.42 s 返回后才开始。应让未完成的解析工作与进程退出解耦。 [DNS 线程池](../../../packages/rbp-sdk/src/rbp_sdk/sync_client.py#L59) · [关闭逻辑](../../../packages/rbp-sdk/src/rbp_sdk/sync_client.py#L150)
+
+### 审查验证结果
+
+- 协议、SDK 和控制端测试共 233 项通过，本轮排除两项真实 Chrome 端到端用例。
+- Ruff、mypy 和 `git diff --check` 均通过。
+
+## 第二十六轮审查
+
+复审了提交 `5e8a212` 上当前工作区针对第二十五轮的修复。本轮发现 1 项 P1 和 2 项 P2，均已在本地复现。**建议暂缓合入。**
+
+### P1
+
+- **管理员重启实例仍可与节点快照对账死锁。** 重启先锁实例，再锁节点。快照对账先锁节点，再锁实例。并发调用实际重启入口和快照服务时，PostgreSQL 返回 `40P01`。应统一加锁顺序，并在取得锁后重新检查实例状态。 [重启入口](../../../services/control-server/src/rbp_control/instances/router.py#L364) · [快照对账](../../../services/control-server/src/rbp_control/nodes/service.py#L479)
+
+### P2
+
+- **清理扫描会在 Worker 确认停止前把临时 Profile 标为 `DELETED`。** 创建期间进入 Drain 后，调度先保存 `STOPPING` 和 `DELETING`。如果节点随后离线，扫描器会跳过实例清理，却因临时 Profile 的 `home_node_id` 为空而直接将其标为已删除。实测没有收到停止回执，实例仍在 `STOPPING`。扫描器应先检查关联实例，确认清理完成后再更新 Profile 状态。 [调度清理](../../../services/control-server/src/rbp_control/scheduling/service.py#L1189) · [清理扫描](../../../services/control-server/src/rbp_control/leases/service.py#L795)
+- **DNS 解析仍可拖过同步截图轮询的总时限。** `asyncio.wait_for()` 到期后，`asyncio.run()` 退出时仍会等待默认线程池中的系统 DNS 查询。模拟慢 DNS 时，配置为 150 ms 的轮询在约 2.55 s 后才返回超时。应让调用方的等待时限独立于 DNS 清理，并限制仍在运行的解析任务数量。 [同步轮询](../../../packages/rbp-sdk/src/rbp_sdk/sync_client.py#L135)
+
+### 审查验证结果
+
+- 协议、SDK 和控制端测试共 231 项通过，本轮排除两项真实 Chrome 端到端用例。
+- Ruff、mypy 和 `git diff --check` 均通过。
+
+## 第二十五轮审查
+
+复审了提交 `5e8a212` 上当前工作区针对第二十四轮的修复。本轮发现 2 项 P1 和 1 项 P2，均已在本地复现。**建议暂缓合入。**
+
+### P1
+
+- **重复释放租约仍可与节点快照对账死锁。** 租约已处于 `RELEASING` 或 `REVOKING` 时，释放和撤销入口会持有 `Lease` 锁，再进入 `complete_lease_fencing()` 等待实例锁。快照对账按相反顺序加锁。用实际释放入口复现了 PostgreSQL `40P01`。应让所有入口遵循同一锁顺序，或在进入隔离确认前结束持有租约锁的事务。 [释放入口](../../../services/control-server/src/rbp_control/leases/service.py#L385) · [快照对账](../../../services/control-server/src/rbp_control/nodes/service.py#L503)
+- **临时实例清理会挡住自己等待的 Worker 回执。** 节点在创建期间进入 Drain 时，调度事务持有 `Node` 行锁并等待 `STOP_BROWSER`。Hub 处理回执时也需要同一把锁，导致命令超时，实例留在 `STOPPING` 等待后续清理。已用实际调度路径和独立 PostgreSQL 会话复现。应先提交待清理状态并释放行锁，再发送停止命令。 [调度清理](../../../services/control-server/src/rbp_control/scheduling/service.py#L1181) · [回执处理](../../../services/control-server/src/rbp_control/hub/control_ws.py#L423)
+
+### P2
+
+- **同步截图超时后，底层请求仍在运行。** 调用方按时收到 `CaptureTimeoutError`，但取消标志要等 HTTP 请求交回控制权后才会被读取。用本地 HTTP 服务缓慢返回响应头时，连续三次超时后，即使关闭 `RbpClient`，仍有三个轮询线程存活。应让超时取消底层 I/O，并限制在途轮询数量。 [轮询实现](../../../packages/rbp-sdk/src/rbp_sdk/sync_client.py#L152) · [客户端关闭](../../../packages/rbp-sdk/src/rbp_sdk/sync_client.py#L383)
+
+### 审查验证结果
+
+- 协议、SDK 和控制端测试共 230 项通过，本轮排除两项真实 Chrome 端到端用例。
+- Ruff、mypy 和 `git diff --check` 均通过。
+
+## 第二十四轮审查
+
+复审范围为提交 `5e8a212` 上当前工作区针对第二十三轮发现的修复。新增回归用例均通过。本轮仍有 2 项 P1 和 2 项 P2，**建议暂缓合入。**
+
+### P1
+
+- **节点快照对账与租约释放仍可死锁。** 快照先锁 `BrowserInstance`，再更新关联的 `Lease`。租约释放和后台重试则先锁 `Lease`，再锁 `BrowserInstance`。用两条 PostgreSQL 事务调用实际服务函数，已复现 `40P01`。应统一两条路径的加锁顺序。 [节点快照](../../../services/control-server/src/rbp_control/nodes/service.py#L503) · [租约释放确认](../../../services/control-server/src/rbp_control/leases/service.py#L217)
+- **凭据吊销后，旧连接仍能完成在途命令。** 断开 RPC 失败时，Hub 会在收到下一条心跳或实例事件时校验数据库代际，但 `COMMAND_RESULT` 仍只按注册表中的代际匹配。旧连接若先返回命令结果，中央仍可能据此确认租约隔离已完成。应把命令结果的有效性绑定到数据库中的连接代际。 [命令回执](../../../services/control-server/src/rbp_control/hub/control_ws.py#L423) · [隔离结果处理](../../../services/control-server/src/rbp_control/leases/service.py#L250)
+
+### P2
+
+- **同步申请持锁等待，阻碍它正在等待的租约释放。** 发现 Profile 仍有租约后，申请会进入重试休眠，同时持有实例和节点行锁。并发释放无法锁定该实例完成隔离，直到同步等待结束。已用 PostgreSQL `NOWAIT` 确认实例锁在休眠期间仍被持有。应在每次重试休眠前结束当前事务。 [实例检查](../../../services/control-server/src/rbp_control/scheduling/service.py#L575) · [同步重试](../../../services/control-server/src/rbp_control/scheduling/service.py#L1347)
+- **同步截图轮询仍可能超过设定时限。** 流式读取会拒绝迟到的结果，但 `stream()` 要等完整响应头到达后才会交回控制权。本地服务逐段返回响应头时，设定为 0.200 秒的轮询在 0.565 秒后才抛出超时。总时限需要覆盖连接、响应头和响应体。 [同步截图轮询](../../../packages/rbp-sdk/src/rbp_sdk/sync_client.py#L172)
+
+### 审查验证结果
+
+- 协议、SDK 和控制端测试共 228 项通过，本轮排除两项真实 Chrome 端到端用例。
+- Ruff、mypy 和 `git diff --check` 均通过。
+
+## 第二十三轮审查
+
+审查范围为提交 `5e8a212` 及当前工作区的修复。**建议暂缓合入。**
+
+### P1
+
+- **有空闲容量时，新申请可能返回 500，排队调度也可能中断。** 当节点只剩一个空位且已有等待请求时，新申请会回滚并准备入队。随后读取已被 SQLAlchemy 标记为过期的 `ctx.principal.id` 会触发 `MissingGreenlet`，使请求返回 500。排队调度也会在回滚后读取 `req_row.id`，中断本轮处理。两条路径均已在本地 PostgreSQL 复现。应在分配前保存标量 ID，回滚后显式重新查询。 [同步申请](../../../services/control-server/src/rbp_control/scheduling/service.py#L1374) · [排队调度](../../../services/control-server/src/rbp_control/scheduling/service.py#L1506)
+- **吊销凭据后，断开 RPC 失败会让旧连接继续修改实例和租约。** 吊销事务推进了数据库中的 `connection_epoch`，但 `INSTANCE_EVENT` 仍只按节点 ID 和实例代际更新记录。旧连接的心跳会刷新 Hub 的内存心跳时间，即使数据库已拒绝写入，连接也会继续留在注册表。应在旧代际被拒绝时注销连接，并在写入实例事件时校验数据库中的连接代际。 [吊销入口](../../../services/control-server/src/rbp_control/nodes/router.py#L342) · [实例事件](../../../services/control-server/src/rbp_control/hub/control_ws.py#L472) · [节点凭据生命周期](specs/node-registry/spec.md#L27-L36)
+
+### P2
+
+- **仍在发送心跳的节点可能一直停在 `OFFLINE`。** 当数据库中的心跳记录落后，但 Hub 仍收到心跳时，扫描器会将节点标为离线并保留 WebSocket。后续心跳即使代际正确也会被丢弃，节点无法恢复调度。已在本地 PostgreSQL 复现。离线扫描应在写入时重新检查心跳时间，并为仍有效的连接保留恢复路径。 [心跳更新](../../../services/control-server/src/rbp_control/nodes/service.py#L728) · [离线扫描](../../../services/control-server/src/rbp_control/nodes/service.py#L804)
+- **节点重连对账和实例复用仍有相反的加锁顺序。** 复用先锁实例，再锁节点。快照对账先锁节点，再更新实例。若恰好处理同一实例，PostgreSQL 可中止其中一个事务，导致申请或握手失败。应统一两条路径的加锁顺序，并在锁内复查状态。 [实例复用](../../../services/control-server/src/rbp_control/scheduling/service.py#L546-L583) · [快照对账](../../../services/control-server/src/rbp_control/nodes/service.py#L469-L551)
+- **同步 SDK 的截图轮询仍可能超出总时限并返回成功。** HTTPX 的读取超时按每次读取计算。用本地 HTTP 服务分段返回元数据时，`poll_timeout_seconds=0.35` 的调用在约 1.12 秒后仍返回了截图。应按单调时钟约束整个轮询请求，并拒绝截止后收到的结果。 [同步截图轮询](../../../packages/rbp-sdk/src/rbp_sdk/sync_client.py#L152-L178)
+
+### 审查验证结果
+
+- Python 首轮测试 302 项通过。
+- 4 项真实浏览器用例的失败在 `5e8a212` 上同样复现，涉及 SDK 与 Browser Use 端到端流程、截图流程中的页面目标查询、Worker 实例崩溃恢复及基准测试。另有一项节点注册与凭据轮换测试在单独复跑时通过。
+- 控制台 5 项单测、Lint、类型检查和生产构建均通过。
+
+## 第二十二轮审查
+
+合并审查上次提交与未提交变更后，节点凭据吊销仍有竞态，排队与同步调度也可能发生数据库死锁，建议修复后再合入。
+
+### P1
+
+- **关闭节点凭据复验与连接注册之间的竞态。** `begin_node_connection()` 在数据库锁内复验凭据，但提交后才注册 WebSocket。如果吊销发生在两者之间，断开操作找不到新连接。吊销也没有推进 `connection_epoch`，随后的 `reconcile_node_snapshot()` 仍可把节点从 `OFFLINE` 改回 `ONLINE`。应让吊销同时使待注册握手失效，并在快照生效前校验连接代际。 [源码](../../../services/control-server/src/rbp_control/hub/control_ws.py#L223-L233) · [节点凭据吊销要求](specs/node-registry/spec.md#L27-L28)
+- **统一排队调度和同步调度的加锁顺序。** 当同一主体的排队申请和同步申请同时尝试复用同一空闲 Profile 时，排队预检先锁 `Principal`，再由 `_attempt_allocate_once()` 锁 `BrowserProfile`。同步路径先锁 Profile，再锁 Principal。两个事务会互相等待，PostgreSQL 会中止其中一个，而当前路径没有捕获并重试死锁。应让排队预检不持有最终授予锁，或统一两条路径的锁顺序。 [源码](../../../services/control-server/src/rbp_control/scheduling/service.py#L1266-L1274)
+
+### P2
+
+- **在取得凭据锁后重新判断过期时间。** 最终授予在调用 `_verify_grant_auth()` 前就计算了 `grant_now`。如果主体锁被另一笔事务持有，且申请所用的 API Key 或控制台会话在等待期间到期，锁内读取虽能看到最新记录，却仍用等待前的时间判断有效性，最终可能授予新租约。应在取得凭据锁后重新读取时钟，再检查凭据及排队请求的截止时间。 [源码](../../../services/control-server/src/rbp_control/scheduling/service.py#L112-L120) · [凭据过期要求](specs/access-control/spec.md#L60-L61)
+- **在候选节点回滚后重新加载 Profile。** 候选节点在加锁复查时失去调度资格，或容量刚好被占满时，`rollback()` 会使会话里的全部 ORM 对象过期，不只是 `locked_node`。下一轮仍直接读取 `profile.home_node_id`，因此指定持久 Profile 的申请会抛出 `MissingGreenlet`，无法检查下一个候选节点。回滚还释放了此前的 Profile 锁。应在新事务中用标量 ID 重新加载并校验 Profile。 [源码](../../../services/control-server/src/rbp_control/scheduling/service.py#L621-L628)
+- **不要让同步申请插队获取同一资源。** 旧申请已经处于 `WAITING` 时，如果其 Profile 刚释放，而队列调度尚未运行，新到的同步请求会直接调用 `_attempt_allocate_once()` 抢占该实例。旧请求因此继续等待，甚至超时。队列内部按创建时间排序无法防止这种插队。应让同步分配也检查同一资源上更早的等待请求。 [源码](../../../services/control-server/src/rbp_control/scheduling/service.py#L1098-L1105) · [FIFO 要求](specs/browser-scheduling/spec.md#L99-L104)
+- **轮换成功后让控制连接使用新凭据。** Worker 收到轮换结果后会保存新凭据，但保留当前 WebSocket。Hub 在后续每次轮换时继续校验握手时捕获的 `auth_cred_hash`。如果控制连接一直未断，到第二次轮换时，首次握手凭据的宽限期早已结束，Hub 会拒绝正常轮换并以 4401 断开节点。应在新凭据保存后主动重新认证，或定义连接凭据的安全交接。 [源码](../../../services/control-server/src/rbp_control/hub/control_ws.py#L395-L399) · [节点凭据生命周期](specs/node-registry/spec.md#L27-L32)
+- **以条件更新标记截图超时。** `fetch_capture_meta()` 和 `purge_expired_captures()` 都先读取 `PENDING`，再无条件写入 `FAILED`。如果上传在令牌过期前已被接收，但在超时检查读到旧状态之后才提交，它写入的 `COMPLETED` 会被覆盖，导致已保存的 PNG 无法下载。并发删除写入的 `EXPIRED` 也可能被覆盖。应仅在数据库中的当前状态仍为 `PENDING` 时标记超时，并在更新未命中时读取实际状态。 [源码](../../../services/control-server/src/rbp_control/captures/service.py#L387-L390) · [截图下载与删除要求](specs/browser-screenshots/spec.md#L67-L75)
+- **按实际宽限截止时间授权截图。** 租约扫描延迟时，超过宽限截止时间的租约仍可能存为 `ACTIVE` 或 `GRACE`。CDP 网关已按时间拒绝这种租约，但截图创建和上传仍只检查状态，因此原租户在扫描纠正状态前仍能发起截图并接收结果。应在两个环节使用与 CDP 网关一致的有效期判定，同时保留管理员的授权例外。 [源码](../../../services/control-server/src/rbp_control/captures/service.py#L139-L142) · [截图授权要求](specs/browser-screenshots/spec.md#L31-L36)
+- **将截图轮询截止时间应用到 HTTP 请求。** 同步和异步 SDK 都只在休眠前检查剩余时间。若剩余时间短于轮询间隔，代码会睡到截止时间后仍发出一次 GET。该请求使用独立的 HTTP 超时，甚至可能在截止后仍返回截图成功。应在休眠后重新检查剩余预算，并限制正在执行的轮询请求，使 `poll_timeout_seconds` 真正约束总轮询时间。 [源码](../../../packages/rbp-sdk/src/rbp_sdk/async_client.py#L132-L140)
+- **在直接返回的 Response 上续期会话 Cookie。** 会话依赖把续期 Cookie 写到 FastAPI 注入的临时 `Response` 上，但截图下载直接构造并返回另一个 `Response`，框架不会合并这些响应头。只通过控制台会话下载截图的客户端可能仍在首次登录的 Cookie 截止时间被登出，尽管服务端会话一直在续期。应把续期头应用到实际发送的响应，同时保留登出清除 Cookie 的行为。 [源码](../../../services/control-server/src/rbp_control/auth/dependencies.py#L96-L101) · [控制台空闲过期要求](specs/access-control/spec.md#L78-L79)
+- **校验实际传给 pg_restore 的备份文件。** `backup-pg.sh` 把备份时的路径写入 `.sha256`，而 `sha256sum -c` 校验的是那个路径。将备份和校验文件一起迁往灾备主机或不同目录后，原路径不存在会导致恢复中止。若原文件仍在，则可能校验原件却恢复未经校验的副本。应使用校验文件中的摘要检查实际传给 `pg_restore` 的文件。 [源码](../../../deploy/scripts/restore-pg.sh#L13-L15)
+- **在升级和回滚命令中使用实际注册的任务名。** Windows 安装脚本注册的是 `RBP-Browser-Worker`，但升级和回滚手册使用 `RBP-Worker`。按默认安装操作时，手册里的命令不会停止或启动实际 Worker。若管理员继续升级，就可能在旧 Worker 和 Chrome 仍运行时替换文件。应让运行手册使用安装脚本所注册的名称。 [源码](../../../docs/operations.md#L53-L58)
+
+### P3
+
+- **忽略工作区中的 pytest 浏览器产物。** 当前未提交的 `pytest-of-devman/` 下有 375 个未忽略文件，包括 Chrome 用户数据目录、缓存和 Worker 数据库。运行 `git add -A` 会将这些本地运行数据一并暂存。建议忽略这个测试输出目录，或把 pytest 的临时目录配置到仓库外。 [源码](../../../.gitignore#L246-L250)
+
+### 审查验证结果
+
+- Python 测试 299 项通过。
+- 一项 SDK 端到端测试和前端测试启动因本地目录权限受阻，未将这些环境错误归因于补丁。
+
+## 第二十一轮审查
+
+**暂不建议合入。** 本轮记录 6 条 P1、16 条 P2。阻塞性问题集中在租约与节点凭据撤销、临时实例清理和截图隔离。
+
+### P1
+
+- **未确认 Chrome 停止时保留临时实例的清理状态。** Hub 对账关闭隧道后，即使 Worker 的 `STOP_BROWSER` 失败或超时，仍会调用 `complete_lease_fencing(..., hub_client=None)`。该函数把缺少 Hub 客户端视为停止成功，可能将仍在运行的 Chrome 记为 `STOPPED`、将 Profile 记为 `DELETED`，并跳过后续清理。应分别确认隧道 fencing 和物理停止。停止结果未知时保留 `STOPPING` 和 `cleanup_pending`。 [源码](../../../services/control-server/src/rbp_control/hub/gateway.py#L957) · [临时 Profile 生命周期](specs/browser-profiles/spec.md#L16)
+- **在注册控制连接前重新验证节点凭据。** 凭据在等待 `NODE_HELLO` 前验证。若管理员在等待期间吊销凭据，断开操作找不到尚未注册的连接，而 `begin_node_connection()` 仍会接受之前的认证结果，节点可以完成快照并重新上线。握手注册和吊销应共享同一项凭据代际检查。 [源码](../../../services/control-server/src/rbp_control/hub/control_ws.py#L211) · [节点凭据生命周期](specs/node-registry/spec.md#L27)
+- **让节点凭据轮换与吊销互斥。** 后台 `ROTATE_CREDENTIAL` 不会重新验证发起连接使用的凭据。若吊销事务先提交，`rotate_node_credential()` 即使没有更新任何有效旧凭据，仍会插入新的有效凭据。断开连接也无法取消已启动的后台任务。轮换应使用与吊销相同的节点锁，并在锁内重新核验发起轮换的凭据。 [源码](../../../services/control-server/src/rbp_control/nodes/service.py#L227) · [节点凭据生命周期](specs/node-registry/spec.md#L27)
+- **将最终租约授予与凭据吊销串行化。** `_verify_grant_auth()` 通过普通查询校验凭据，凭据吊销和禁用主体不使用调度持有的配额锁。如果吊销发生在最终鉴权和租约提交之间，就会漏掉尚未提交的租约，调度随后仍能提交 `ACTIVE` 租约。应在授予和吊销共享的主体锁或凭据锁下重新检查凭据状态。 [源码](../../../services/control-server/src/rbp_control/scheduling/service.py#L106) · [凭据吊销即时生效](specs/access-control/spec.md#L60)
+- **将截图授权绑定到同一份租约快照。** 项目管理员可以凭自己的租约通过未受其管理的 Profile 的实例访问校验。如果实例在两次查询之间换租，截图请求会取得新租约，所有者检查却只对 `OPERATOR` 执行，导致命令和上传校验都绑定到另一位用户的有效租约。应根据写入截图记录的同一份租约和代际授权，仅允许平台管理员和该 Profile 所属项目的管理员跳过所有者检查。 [源码](../../../services/control-server/src/rbp_control/captures/service.py#L110) · [截图授权](specs/browser-screenshots/spec.md#L29)
+- **在 CDP 握手时按实际时间拒绝过期租约。** 扫描任务延迟时，超过宽限期的租约可能仍显示为 `ACTIVE` 或 `GRACE`。`issue_connect_ticket()` 和网关握手只检查状态，这段时间仍可签发票据并建立新的控制连接。应在签发票据、消费票据和隧道配对时统一检查实际宽限截止时间。 [源码](../../../services/control-server/src/rbp_control/hub/gateway.py#L487) · [租约宽限期](specs/browser-leases/spec.md#L45)
+
+### P2
+
+- **在回滚前保存已失去调度资格的节点 ID。** 候选节点在初选与锁内复查之间被 Drain 或修改标签时，代码先 `rollback()`，再读取已被 SQLAlchemy 标记为过期的 `locked_node.id`。这会触发隐式数据库 I/O，在异步会话中抛出 `MissingGreenlet`，使申请返回 500。应在回滚前保存标量 ID，并在重试时使用新鲜数据。 [源码](../../../services/control-server/src/rbp_control/scheduling/service.py#L690) · [节点调度资格](specs/node-registry/spec.md#L56)
+- **在授予新建实例的租约前复查 Drain 状态。** 节点资格只在提交容量预留前检查。若管理员在等待 `CREATE_BROWSER` 回执期间 Drain 节点，最终事务仍会授予新租约。应在最终授予事务中锁定并刷新节点。已进入 Drain 时，持久实例可以保留为空闲，临时实例应进入清理流程。 [源码](../../../services/control-server/src/rbp_control/scheduling/service.py#L995) · [Drain 语义](specs/node-registry/spec.md#L77)
+- **对实例截图列表应用逐条截图的访问权限。** 当前租户通过实例访问检查后，可以看到该实例最近 100 条截图的元数据，包括前任租户的租约、目标和请求者。单张截图的下载检查仍然生效。应在分页或限量前按请求者、截图所属项目和平台管理员权限过滤。 [源码](../../../services/control-server/src/rbp_control/captures/router.py#L119) · [截图元数据访问权限](specs/browser-screenshots/spec.md#L62)
+- **禁止迟到的上传恢复已删除截图。** 调用方删除 `PENDING` 截图后，上传令牌仍然有效。Worker 的迟到上传可以把截图写回 `COMPLETED`。应仅允许 `PENDING` 记录消费令牌，并让删除和上传共享记录锁或使用条件更新。 [源码](../../../services/control-server/src/rbp_control/captures/service.py#L269) · [截图删除](specs/browser-screenshots/spec.md#L69)
+- **文件删除失败时保留截图对象键以供重试。** 手动删除和保留期清理都吞掉 `delete_object()` 的异常，随后清空对象键并将记录标为 `EXPIRED`。存储卷暂时不可写时，截图文件仍留在磁盘，API 却报告成功，清理器也无法重试。应在确认文件已删除后清空对象键，或保留可重试的待删除状态。 [源码](../../../services/control-server/src/rbp_control/captures/service.py#L435) · [截图保留与删除](specs/browser-screenshots/spec.md#L69)
+- **返回 PNG 的实际像素尺寸。** 视口截图也使用 `Page.getLayoutMetrics` 的整页内容尺寸。页面高于视口时，PNG 只包含视口，API 和 SDK 却报告整页高度。高 DPI 下的 CSS 尺寸也可能与像素尺寸不同。应从编码后的 PNG 读取宽高，并用内容尺寸计算整页裁剪。 [源码](../../../services/windows-worker/src/rbp_worker/chrome.py#L185) · [截图元数据](specs/browser-screenshots/spec.md#L55)
+- **为 SDK 的截图轮询设置总截止时间。** API 返回 `202` 后、后台任务完成前重启，可能丢失进程内任务，截图记录会一直停在 `PENDING`，直到默认七天的保留期结束。同步和异步 SDK 都会继续轮询，单次 HTTP 请求超时无法约束循环。两个客户端应有轮询总截止时间并返回类型化错误，服务端也应将失去执行任务的截图标为失败。 [源码](../../../packages/rbp-sdk/src/rbp_sdk/async_client.py#L127) · [截图超时](specs/browser-screenshots/spec.md#L36)
+- **修改 ACL 后重新加载完整的 Profile 详情。** `PUT /acl` 返回单条 ACL，`DELETE /acl/{principal_id}` 返回 204，控制台却将两者都用作 `ProfileDetailOut`。授权成功会丢失 Profile ID 和 ACL 列表，撤销成功会使对话框内容消失。应修正客户端返回类型，并在写入成功后用原 Profile ID 重新读取详情。 [源码](../../../web/admin-console/src/views/ProfilesView.vue#L45) · [控制台 ACL 管理](specs/admin-console/spec.md#L34)
+- **让浏览器会话 Cookie 遵循配置的空闲期限。** 有效请求会延长服务端会话，但两个 Cookie 的 `Max-Age` 只在登录时设置。即使用户持续操作，浏览器也会在默认的登录后八小时丢弃 Cookie。应在续期时刷新两个 Cookie，或让 Cookie 至少保留到服务端空闲期限结束。 [源码](../../../services/control-server/src/rbp_control/auth/router.py#L165) · [控制台空闲过期](specs/access-control/spec.md#L78)
+- **收到会话失效的 401 后返回登录页。** 会话过期或登录 Key 被吊销后，共用 API 客户端只抛出 `RbpApiError`，路由守卫不会重新验证已初始化的会话。用户仍停在原页面，后续操作持续返回 401。应清除失效会话和 CSRF 状态并跳转登录页，同时让登录请求继续展示凭据错误。 [源码](../../../web/admin-console/src/api/client.ts#L81) · [控制台会话过期场景](specs/access-control/spec.md#L81)
+- **让环境变量覆盖中央 YAML 中的同名配置。** `cls(**data)` 把 YAML 作为优先级更高的构造参数传给 Pydantic Settings。审查已确认 YAML 中的 `log_level: INFO` 会覆盖 `RBP_SERVICE__LOG_LEVEL=DEBUG`，同样的优先级也会影响部署时覆盖凭据或数据库地址。应将 YAML 注册为低优先级配置源，并验证嵌套环境变量覆盖。 [源码](../../../services/control-server/src/rbp_control/config.py#L126) · [中央配置任务](tasks.md#L34)
+- **只在数据库达到应用要求的迁移版本时报告就绪。** `/readyz` 只检查 `alembic_version` 是否非空。数据库仍处于初始版本 `7cbc971042dd` 时也会返回 200，但当前代码依赖的字段尚未创建。应与应用要求的 Alembic head 比较，并验证旧版本返回 503。 [源码](../../../services/control-server/src/rbp_control/health.py#L34) · [就绪探针要求](specs/platform-observability/spec.md#L27)
+- **在 Worker 持续运行期间定期清理过期日志。** `cleanup_old_logs()` 只在 Worker 启动时调用。长期运行的节点为每个新实例创建独立日志，按大小轮转只限制单个实例的日志量。应定期执行保留期清理，跳过仍在写入的日志。 [源码](../../../services/windows-worker/src/rbp_worker/cli.py#L29) · [日志保留要求](specs/platform-observability/spec.md#L41)
+- **使用不依赖系统语言的 SID 设置 Worker 目录权限。** 在内置管理员组名称不是 `Administrators` 的 Windows 上，第二个 `icacls` 可能在关闭继承后失败，导致运行账号缺少目录权限。默认 Windows PowerShell 5.1 不会仅凭 `$ErrorActionPreference = 'Stop'` 将外部命令的非零退出码转为终止错误。应使用内置组 SID，并在注册计划任务前检查两个 ACL 命令的退出码。 [源码](../../../deploy/windows/install-worker.ps1#L55) · [Windows 节点安装说明](../../../docs/windows-node-setup.md#L28)
+- **将默认 HTTP 入口重定向到实际发布的 HTTPS 端口。** Compose 默认在 `8080` 和 `8443` 分别发布 HTTP 和 HTTPS。当前重定向移除端口，浏览器会访问 `443`，默认部署下无法从 HTTP 入口到达控制台。应根据部署配置生成重定向地址，或使默认端口映射与重定向一致。 [源码](../../../deploy/nginx/rbp.conf#L13) · [Compose 的默认端口映射](../../../deploy/docker-compose.yml#L93)
+- **让部署文档中的 Shell 脚本可直接执行。** 证书生成、数据库备份和恢复脚本以 Git 模式 `100644` 提交，而文档使用 `./deploy/scripts/*.sh` 直接执行。干净的 Linux checkout 会报 `Permission denied`。应为三个脚本提交可执行位，或统一在文档中通过 `bash` 执行。 [源码](../../../deploy/scripts/gen-dev-certs.sh#L1) · [证书生成步骤](../../../docs/deployment.md#L8) · [备份恢复步骤](../../../docs/operations.md#L30)
+
+### 验证结果
+
+- 15 项后端回归测试通过。
+- 协议和 Windows Worker 测试共 250 项通过。另有 1 项真实 Chrome 测试因本地 GPU 进程报访问拒绝而失败，该用例的结果不足以判断 Chrome 恢复逻辑。
+
+## 第二十轮审查
 
 **暂不建议合入。** 本轮发现 4 条 P1，均已独立复现。第十九轮新增的 5 项回归用例均通过。
 

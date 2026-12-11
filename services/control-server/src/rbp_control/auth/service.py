@@ -196,6 +196,20 @@ async def revoke_api_key(
     key_rec = await session.get(ApiKey, key_id)
     if key_rec is None:
         raise AppError(ErrorCode.NOT_FOUND, "API key not found")
+    # Lock Principal first (same order as _verify_grant_auth) then ApiKey to serialize with grants
+    await session.execute(
+        select(Principal).where(Principal.id == key_rec.principal_id).with_for_update()
+    )
+    key_rec = (
+        await session.execute(
+            select(ApiKey)
+            .where(ApiKey.id == key_id)
+            .with_for_update()
+            .execution_options(populate_existing=True)
+        )
+    ).scalar_one_or_none()
+    if key_rec is None:
+        raise AppError(ErrorCode.NOT_FOUND, "API key not found")
     cur_now = now or datetime.now(UTC)
     if key_rec.revoked_at is None:
         key_rec.revoked_at = cur_now
@@ -209,7 +223,14 @@ async def disable_principal(
     *,
     principal_id: str,
 ) -> Principal:
-    principal = await session.get(Principal, principal_id)
+    principal = (
+        await session.execute(
+            select(Principal)
+            .where(Principal.id == principal_id)
+            .with_for_update()
+            .execution_options(populate_existing=True)
+        )
+    ).scalar_one_or_none()
     if principal is None:
         raise AppError(ErrorCode.NOT_FOUND, "Principal not found")
     principal.status = "DISABLED"

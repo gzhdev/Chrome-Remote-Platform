@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import uuid
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
@@ -11,6 +11,7 @@ from rbp_protocol import (
     ACTIVE_LEASE_STATES,
     TERMINAL_LEASE_STATES,
     CloseTunnelPayload,
+    CommandResultPayload,
     ErrorCode,
     GetBrowserPayload,
     InstanceState,
@@ -23,6 +24,7 @@ from rbp_protocol import (
     ProfileStatus,
     StopBrowserPayload,
     assert_transition,
+    protocol_supports_stop_profile_id,
 )
 from sqlalchemy import delete, select, tuple_, update
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -52,6 +54,90 @@ from rbp_control.nodes.hub_client import HubClient
 
 def _aware(dt: datetime) -> datetime:
     return dt.replace(tzinfo=UTC) if dt.tzinfo is None else dt.astimezone(UTC)
+
+
+async def dispatch_profile_dir_cleanup(
+    send_command: Callable[..., Awaitable[CommandResultPayload]],
+    *,
+    node_id: str,
+    node_protocol_version: str | None,
+    last_instance_id: str | None,
+    profile_id: str,
+    reason: str,
+    request_id: str,
+    deadline_seconds: float = 10.0,
+) -> bool:
+    """Delete a profile directory safely only on Workers supporting protocol >= 1.1.
+
+    Legacy 1.0 Workers ignore ``StopBrowserPayload.profile_id`` and do not check local profile
+    locks when deleting by missing ``instance_id``; sending ``instance_id=profile_id`` to a 1.0
+    Worker could delete a profile directory held by another live instance. Therefore, when
+    ``node_protocol_version`` does not confirm >= 1.1 support, this skips directory deletion and
+    returns ``False`` so the profile stays ``DELETING`` until the Worker upgrades.
+    """
+    if not protocol_supports_stop_profile_id(node_protocol_version):
+        return False
+    target_inst_id = last_instance_id or profile_id
+    try:
+        cmd_res = await send_command(
+            node_id=node_id,
+            command_type=MessageType.STOP_BROWSER,
+            payload=StopBrowserPayload(
+                instance_id=target_inst_id,
+                profile_id=profile_id,
+                reason=reason,
+                delete_profile_dir=True,
+            ),
+            request_id=request_id,
+            deadline_seconds=deadline_seconds,
+        )
+    except (AppError, Exception):
+        return False
+    return bool(cmd_res.ok and cmd_res.data.get("profile_dir_deleted") is True)
+
+
+async def dispatch_stop_and_delete_profile_dir(
+    send_command: Callable[..., Awaitable[CommandResultPayload]],
+    *,
+    node_id: str,
+    node_protocol_version: str | None,
+    instance_id: str,
+    profile_id: str,
+    generation: int | None = None,
+    reason: str,
+    request_id: str,
+    deadline_seconds: float = 15.0,
+) -> tuple[bool, bool]:
+    """Stop an instance and delete its profile directory only when confirmed by a >= 1.1 Worker.
+
+    Sends a single ``STOP_BROWSER`` command and returns ``(stop_ok, profile_dir_deleted_confirmed)``.
+    On legacy 1.0 / unknown-version Workers, sends ``delete_profile_dir=False`` so the browser
+    process still stops safely without risking an unlocked directory delete, and returns
+    ``(True, False)`` so the profile remains ``DELETING`` until confirmed by a >= 1.1 Worker.
+    """
+    supports_profile_id = protocol_supports_stop_profile_id(node_protocol_version)
+    try:
+        stop_res = await send_command(
+            node_id=node_id,
+            command_type=MessageType.STOP_BROWSER,
+            payload=StopBrowserPayload(
+                instance_id=instance_id,
+                profile_id=profile_id,
+                generation=generation,
+                reason=reason,
+                delete_profile_dir=supports_profile_id,
+            ),
+            request_id=request_id,
+            deadline_seconds=deadline_seconds,
+        )
+    except (AppError, Exception):
+        return False, False
+    if not stop_res.ok:
+        return False, False
+    dir_deleted_ok = bool(
+        supports_profile_id and stop_res.data.get("profile_dir_deleted") is True
+    )
+    return True, dir_deleted_ok
 
 
 ACTIVE_RESERVATION_STATUSES: tuple[str, ...] = ("ACTIVE", "RECONCILING")
@@ -182,15 +268,54 @@ async def renew_lease(
     return lease
 
 
+def is_lease_connectable(
+    lease: Lease,
+    *,
+    now: datetime,
+    reconnect_grace_seconds: int = 60,
+) -> bool:
+    """Return True iff lease is ACTIVE/GRACE and has not passed its actual grace deadline."""
+    if lease.state not in {LeaseState.ACTIVE.value, LeaseState.GRACE.value}:
+        return False
+    cur_now = _aware(now)
+    if lease.state == LeaseState.GRACE.value:
+        return lease.grace_until is not None and _aware(lease.grace_until) > cur_now
+    if _aware(lease.expires_at) > cur_now:
+        return True
+    effective_grace_until = (
+        _aware(lease.grace_until)
+        if lease.grace_until is not None
+        else _aware(lease.expires_at) + timedelta(seconds=max(0, reconnect_grace_seconds))
+    )
+    return effective_grace_until > cur_now
+
+
 async def complete_lease_fencing(
     session: AsyncSession,
     *,
     lease_id: str,
     hub_client: HubClient | None,
+    ephemeral_stop_confirmed: bool = False,
+    ephemeral_dir_deleted_confirmed: bool | None = None,
     now: datetime | None = None,
 ) -> Lease:
     """Attempt CLOSE_TUNNEL fencing on node; finalize lease to RELEASED only once node confirms."""
     cur_now = now or datetime.now(UTC)
+    # Peek instance_id first so we lock BrowserInstance BEFORE Lease (matching reconcile_node_snapshot)
+    peek_inst_id = (
+        await session.execute(select(Lease.instance_id).where(Lease.id == lease_id))
+    ).scalar_one_or_none()
+    if peek_inst_id is None:
+        raise AppError(ErrorCode.NOT_FOUND, "Lease not found")
+
+    instance = (
+        await session.execute(
+            select(BrowserInstance)
+            .where(BrowserInstance.id == peek_inst_id)
+            .with_for_update()
+            .execution_options(populate_existing=True)
+        )
+    ).scalar_one_or_none()
     lease = await _lock_lease_for_update(session, lease_id)
     cur_state = LeaseState(lease.state)
     if cur_state in TERMINAL_LEASE_STATES:
@@ -198,13 +323,9 @@ async def complete_lease_fencing(
     if cur_state not in {LeaseState.RELEASING, LeaseState.REVOKING}:
         return lease
 
-    instance = (
-        await session.execute(
-            select(BrowserInstance).where(BrowserInstance.id == lease.instance_id).with_for_update()
-        )
-    ).scalar_one_or_none()
-    profile = await session.get(BrowserProfile, lease.profile_id)
-    node = await session.get(Node, lease.node_id)
+    profile = await session.get(BrowserProfile, lease.profile_id, populate_existing=True)
+    node = await session.get(Node, lease.node_id, populate_existing=True)
+    expected_node_epoch = node.connection_epoch if node is not None else None
 
     # Check if node already confirmed stopped/reconciled past this fence epoch, else call CLOSE_TUNNEL
     fenced_ok = False
@@ -222,7 +343,6 @@ async def complete_lease_fencing(
         if close_res is not None:
             if close_res.get("fenced"):
                 fenced_ok = True
-                instance.fenced_epoch = max(instance.fenced_epoch, lease.lease_epoch)
         else:
             try:
                 res = await hub_client.send_command(
@@ -238,9 +358,22 @@ async def complete_lease_fencing(
                 )
                 if res.ok:
                     fenced_ok = True
-                    instance.fenced_epoch = max(instance.fenced_epoch, lease.lease_epoch)
             except AppError:
                 fenced_ok = False
+        if fenced_ok:
+            # Re-verify node was not revoked / superseded in DB while CLOSE_TUNNEL was in-flight
+            fresh_node = await session.get(Node, lease.node_id, populate_existing=True)
+            if (
+                fresh_node is None
+                or fresh_node.status == NodeState.OFFLINE.value
+                or (
+                    expected_node_epoch is not None
+                    and fresh_node.connection_epoch != expected_node_epoch
+                )
+            ):
+                fenced_ok = False
+            else:
+                instance.fenced_epoch = max(instance.fenced_epoch, lease.lease_epoch)
 
     if not fenced_ok:
         # Leave lease in RELEASING/REVOKING so scanner/reconnect completes fencing before reallocation
@@ -254,35 +387,43 @@ async def complete_lease_fencing(
 
     if instance is not None and instance.state != InstanceState.STOPPED.value:
         if profile is not None and profile.mode == ProfileMode.EPHEMERAL.value:
-            # Ephemeral profile + instance must be destroyed after lease ends
-            stopped_ok = False
-            if hub_client is None:
-                stopped_ok = True
-            elif node is not None and node.status != NodeState.OFFLINE.value:
-                try:
-                    stop_res = await hub_client.send_command(
-                        lease.node_id,
-                        command_type=MessageType.STOP_BROWSER,
-                        payload=StopBrowserPayload(
-                            instance_id=instance.id,
-                            generation=instance.generation,
-                            reason="ephemeral_lease_ended",
-                            delete_profile_dir=True,
-                        ),
-                        request_id=f"stop-eph-{lease.id}",
-                        deadline_seconds=20.0,
-                    )
-                    stopped_ok = stop_res.ok
-                except AppError:
-                    stopped_ok = False
+            # Ephemeral profile + instance must be destroyed after lease ends; never assume
+            # stopped merely because hub_client is None unless caller confirmed physical stop.
+            stopped_ok = ephemeral_stop_confirmed
+            dir_deleted_ok = (
+                ephemeral_stop_confirmed
+                if ephemeral_dir_deleted_confirmed is None
+                else ephemeral_dir_deleted_confirmed
+            )
+            if (
+                not stopped_ok
+                and hub_client is not None
+                and node is not None
+                and node.status != NodeState.OFFLINE.value
+            ):
+                stopped_ok, dir_deleted_ok = await dispatch_stop_and_delete_profile_dir(
+                    hub_client.send_command,
+                    node_id=lease.node_id,
+                    node_protocol_version=node.protocol_version,
+                    instance_id=instance.id,
+                    profile_id=lease.profile_id,
+                    generation=instance.generation,
+                    reason="ephemeral_lease_ended",
+                    request_id=f"stop-eph-{lease.id}",
+                    deadline_seconds=20.0,
+                )
             if stopped_ok:
                 instance.state = InstanceState.STOPPED.value
                 instance.stopped_at = cur_now
                 instance.cleanup_pending = False
                 instance.updated_at = cur_now
-                profile.status = ProfileStatus.DELETED.value
-                profile.deleted_at = cur_now
-                profile.updated_at = cur_now
+                if dir_deleted_ok:
+                    profile.status = ProfileStatus.DELETED.value
+                    profile.deleted_at = cur_now
+                    profile.updated_at = cur_now
+                elif profile.status != ProfileStatus.DELETED.value:
+                    profile.status = ProfileStatus.DELETING.value
+                    profile.updated_at = cur_now
             else:
                 if instance.state in {
                     InstanceState.READY.value,
@@ -302,6 +443,25 @@ async def complete_lease_fencing(
                 instance.state = InstanceState.READY.value
             instance.last_used_at = cur_now
             instance.updated_at = cur_now
+        await notify_event(session, "instance_changed", instance.id)
+    elif (
+        instance is not None
+        and instance.state == InstanceState.STOPPED.value
+        and profile is not None
+        and profile.mode == ProfileMode.EPHEMERAL.value
+        and profile.status != ProfileStatus.DELETED.value
+    ):
+        instance.cleanup_pending = False
+        dir_deleted_ok = (
+            True if ephemeral_dir_deleted_confirmed is None else ephemeral_dir_deleted_confirmed
+        )
+        if dir_deleted_ok:
+            profile.status = ProfileStatus.DELETED.value
+            profile.deleted_at = cur_now
+            profile.updated_at = cur_now
+        else:
+            profile.status = ProfileStatus.DELETING.value
+            profile.updated_at = cur_now
         await notify_event(session, "instance_changed", instance.id)
 
     await session.flush()
@@ -328,12 +488,13 @@ async def release_lease(
         return lease
 
     cur_now = now or datetime.now(UTC)
+    lease_id_val = lease.id
     if cur_state in {LeaseState.ACTIVE, LeaseState.GRACE}:
         assert_transition(cur_state, LeaseState.RELEASING)
         lease.state = LeaseState.RELEASING.value
         lease.updated_at = cur_now
         LEASE_TRANSITIONS_TOTAL.labels(outcome="released").inc()
-        await notify_event(session, "lease_changed", lease.id)
+        await notify_event(session, "lease_changed", lease_id_val)
         profile = await session.get(BrowserProfile, lease.profile_id)
         await record_audit_event(
             session,
@@ -341,15 +502,19 @@ async def release_lease(
             actor_id=ctx.principal.id,
             action="lease.release",
             resource_type="lease",
-            resource_id=lease.id,
+            resource_id=lease_id_val,
             project_id=profile.project_id if profile else None,
             result="success",
             request_id=request_id,
             source_ip=source_ip,
         )
         await session.commit()
+    else:
+        # Already RELEASING/REVOKING: release the Lease lock before complete_lease_fencing()
+        # acquires BrowserInstance -> Lease so repeated releases cannot deadlock with snapshot reconcile.
+        await session.rollback()
 
-    updated = await complete_lease_fencing(session, lease_id=lease.id, hub_client=hub_client, now=cur_now)
+    updated = await complete_lease_fencing(session, lease_id=lease_id_val, hub_client=hub_client, now=cur_now)
     if commit_final:
         await session.commit()
     return updated
@@ -378,13 +543,14 @@ async def revoke_lease(
         return lease
 
     cur_now = now or datetime.now(UTC)
+    lease_id_val = lease.id
     if cur_state in {LeaseState.ACTIVE, LeaseState.GRACE}:
         assert_transition(cur_state, LeaseState.REVOKING)
         lease.state = LeaseState.REVOKING.value
         lease.revoke_reason = reason
         lease.updated_at = cur_now
         LEASE_TRANSITIONS_TOTAL.labels(outcome="revoked").inc()
-        await notify_event(session, "lease_changed", lease.id)
+        await notify_event(session, "lease_changed", lease_id_val)
         profile = await session.get(BrowserProfile, lease.profile_id)
         await record_audit_event(
             session,
@@ -392,7 +558,7 @@ async def revoke_lease(
             actor_id=actor_id,
             action="lease.revoke",
             resource_type="lease",
-            resource_id=lease.id,
+            resource_id=lease_id_val,
             project_id=profile.project_id if profile else None,
             result="success",
             reason=reason,
@@ -400,8 +566,12 @@ async def revoke_lease(
             source_ip=source_ip,
         )
         await session.commit()
+    else:
+        # Already RELEASING/REVOKING: release the Lease lock before complete_lease_fencing()
+        # acquires BrowserInstance -> Lease so repeated revokes cannot deadlock with snapshot reconcile.
+        await session.rollback()
 
-    updated = await complete_lease_fencing(session, lease_id=lease.id, hub_client=hub_client, now=cur_now)
+    updated = await complete_lease_fencing(session, lease_id=lease_id_val, hub_client=hub_client, now=cur_now)
     if commit_final:
         await session.commit()
     return updated
@@ -422,6 +592,19 @@ async def force_fence_lease(
         raise AppError(ErrorCode.FORBIDDEN, "Platform Admin required for force-fence")
     if not reason.strip():
         raise AppError(ErrorCode.VALIDATION_FAILED, "Reason is required for force-fence")
+    peek_inst_id = (
+        await session.execute(select(Lease.instance_id).where(Lease.id == lease_id))
+    ).scalar_one_or_none()
+    if peek_inst_id is None:
+        raise AppError(ErrorCode.NOT_FOUND, "Lease not found")
+    inst = (
+        await session.execute(
+            select(BrowserInstance)
+            .where(BrowserInstance.id == peek_inst_id)
+            .with_for_update()
+            .execution_options(populate_existing=True)
+        )
+    ).scalar_one_or_none()
     lease = await _lock_lease_for_update(session, lease_id)
     cur_state = LeaseState(lease.state)
     if cur_state in TERMINAL_LEASE_STATES:
@@ -441,7 +624,6 @@ async def force_fence_lease(
     lease.released_at = cur_now
     lease.updated_at = cur_now
 
-    inst = await session.get(BrowserInstance, lease.instance_id)
     if inst is not None and inst.state != InstanceState.STOPPED.value:
         inst.fenced_epoch = max(inst.fenced_epoch, lease.lease_epoch)
         inst.state = InstanceState.STOPPED.value
@@ -658,6 +840,7 @@ async def scan_pending_cleanups(
         .scalars()
         .all()
     )
+    touched_profile_ids: set[str] = set()
     for inst_id in pending_inst_ids:
         inst = await session.get(BrowserInstance, inst_id, populate_existing=True)
         if inst is None or not inst.cleanup_pending or inst.state == InstanceState.STOPPED.value:
@@ -670,31 +853,51 @@ async def scan_pending_cleanups(
             prof.mode == ProfileMode.EPHEMERAL.value or prof.status == ProfileStatus.DELETING.value
         )
         ok = False
-        try:
-            cmd_res = await hub_client.send_command(
-                inst.node_id,
-                command_type=MessageType.STOP_BROWSER,
-                payload=StopBrowserPayload(
-                    instance_id=inst.id,
-                    generation=inst.generation,
-                    reason="pending_cleanup_retry",
-                    delete_profile_dir=del_dir,
-                ),
+        dir_deleted_ok = False
+        if del_dir and prof is not None:
+            touched_profile_ids.add(prof.id)
+            ok, dir_deleted_ok = await dispatch_stop_and_delete_profile_dir(
+                hub_client.send_command,
+                node_id=inst.node_id,
+                node_protocol_version=node.protocol_version,
+                instance_id=inst.id,
+                profile_id=inst.profile_id,
+                generation=inst.generation,
+                reason="pending_cleanup_retry",
                 request_id=f"retry-cleanup-{inst.id}",
                 deadline_seconds=15.0,
             )
-            ok = cmd_res.ok
-        except AppError:
-            ok = False
+        else:
+            try:
+                cmd_res = await hub_client.send_command(
+                    inst.node_id,
+                    command_type=MessageType.STOP_BROWSER,
+                    payload=StopBrowserPayload(
+                        instance_id=inst.id,
+                        profile_id=inst.profile_id,
+                        generation=inst.generation,
+                        reason="pending_cleanup_retry",
+                        delete_profile_dir=False,
+                    ),
+                    request_id=f"retry-cleanup-{inst.id}",
+                    deadline_seconds=15.0,
+                )
+                ok = cmd_res.ok
+            except AppError:
+                ok = False
         if ok:
             inst.state = InstanceState.STOPPED.value
             inst.stopped_at = cur_now
             inst.cleanup_pending = False
             inst.updated_at = cur_now
             if del_dir and prof is not None and prof.status != ProfileStatus.DELETED.value:
-                prof.status = ProfileStatus.DELETED.value
-                prof.deleted_at = cur_now
-                prof.updated_at = cur_now
+                if dir_deleted_ok:
+                    prof.status = ProfileStatus.DELETED.value
+                    prof.deleted_at = cur_now
+                    prof.updated_at = cur_now
+                else:
+                    prof.status = ProfileStatus.DELETING.value
+                    prof.updated_at = cur_now
             await notify_event(session, "instance_changed", inst.id)
             await session.commit()
             cleaned += 1
@@ -709,19 +912,40 @@ async def scan_pending_cleanups(
         .all()
     )
     for prof_id in deleting_profile_ids:
+        if prof_id in touched_profile_ids:
+            continue
         prof = await session.get(BrowserProfile, prof_id, populate_existing=True)
         if prof is None or prof.status != ProfileStatus.DELETING.value:
             continue
-        if prof.home_node_id is None:
-            prof.status = ProfileStatus.DELETED.value
-            prof.deleted_at = cur_now
-            prof.updated_at = cur_now
-            await session.commit()
-            cleaned += 1
+        # Never mark a DELETING profile (including ephemeral profiles with home_node_id=None)
+        # as DELETED while any associated instance is still non-STOPPED or while an active
+        # reservation still references it. Once all instances are STOPPED, allow profile
+        # directory cleanup to proceed independently even if an old cleanup_pending flag was set.
+        pending_inst = (
+            await session.execute(
+                select(BrowserInstance.id)
+                .where(
+                    BrowserInstance.profile_id == prof.id,
+                    BrowserInstance.state != InstanceState.STOPPED.value,
+                )
+                .limit(1)
+            )
+        ).scalar_one_or_none()
+        if pending_inst is not None:
             continue
-        node = await session.get(Node, prof.home_node_id, populate_existing=True)
-        if node is None or node.status == NodeState.OFFLINE.value:
+        pending_res = (
+            await session.execute(
+                select(CapacityReservation.id)
+                .where(
+                    CapacityReservation.profile_id == prof.id,
+                    CapacityReservation.status.in_(ACTIVE_RESERVATION_STATUSES),
+                )
+                .limit(1)
+            )
+        ).scalar_one_or_none()
+        if pending_res is not None:
             continue
+
         last_inst = (
             await session.execute(
                 select(BrowserInstance)
@@ -730,26 +954,37 @@ async def scan_pending_cleanups(
                 .limit(1)
             )
         ).scalar_one_or_none()
-        if last_inst is not None and last_inst.state != InstanceState.STOPPED.value:
+        target_node_id = prof.home_node_id or (last_inst.node_id if last_inst is not None else None)
+        if target_node_id is None:
+            prof.status = ProfileStatus.DELETED.value
+            prof.deleted_at = cur_now
+            prof.updated_at = cur_now
+            await session.commit()
+            cleaned += 1
             continue
-        target_inst_id = last_inst.id if last_inst is not None else prof.id
-        ok = False
-        try:
-            cmd_res = await hub_client.send_command(
-                prof.home_node_id,
-                command_type=MessageType.STOP_BROWSER,
-                payload=StopBrowserPayload(
-                    instance_id=target_inst_id,
-                    reason="profile_deleted_retry",
-                    delete_profile_dir=True,
-                ),
-                request_id=f"retry-del-prof-{prof.id}",
-                deadline_seconds=10.0,
-            )
-            ok = cmd_res.ok
-        except AppError:
-            ok = False
+        node = await session.get(Node, target_node_id, populate_existing=True)
+        if node is None or node.status == NodeState.OFFLINE.value:
+            continue
+        ok = await dispatch_profile_dir_cleanup(
+            hub_client.send_command,
+            node_id=target_node_id,
+            node_protocol_version=node.protocol_version,
+            last_instance_id=last_inst.id if last_inst is not None else None,
+            profile_id=prof.id,
+            reason="profile_deleted_retry",
+            request_id=f"retry-del-prof-{prof.id}",
+            deadline_seconds=10.0,
+        )
         if ok:
+            await session.execute(
+                update(BrowserInstance)
+                .where(
+                    BrowserInstance.profile_id == prof.id,
+                    BrowserInstance.state == InstanceState.STOPPED.value,
+                    BrowserInstance.cleanup_pending.is_(True),
+                )
+                .values(cleanup_pending=False, updated_at=cur_now)
+            )
             prof.status = ProfileStatus.DELETED.value
             prof.deleted_at = cur_now
             prof.updated_at = cur_now
@@ -954,23 +1189,39 @@ async def reconcile_uncertain_create(
     await notify_event(session, "instance_changed", instance_id)
     await session.commit()
 
+    node_row = await session.get(Node, node_id, populate_existing=True)
     stop_ok = False
-    try:
-        stop_res = await hub_client.send_command(
-            node_id,
-            command_type=MessageType.STOP_BROWSER,
-            payload=StopBrowserPayload(
-                instance_id=instance_id,
-                generation=observed_gen,
-                reason=reason,
-                delete_profile_dir=del_dir,
-            ),
+    dir_deleted_ok = False
+    if del_dir:
+        stop_ok, dir_deleted_ok = await dispatch_stop_and_delete_profile_dir(
+            hub_client.send_command,
+            node_id=node_id,
+            node_protocol_version=node_row.protocol_version if node_row is not None else None,
+            instance_id=instance_id,
+            profile_id=profile_id,
+            generation=observed_gen,
+            reason=reason,
             request_id=f"reconcile-stop-{instance_id}",
             deadline_seconds=10.0,
         )
-        stop_ok = stop_res.ok
-    except (AppError, Exception):
-        stop_ok = False
+    else:
+        try:
+            stop_res = await hub_client.send_command(
+                node_id,
+                command_type=MessageType.STOP_BROWSER,
+                payload=StopBrowserPayload(
+                    instance_id=instance_id,
+                    profile_id=profile_id,
+                    generation=observed_gen,
+                    reason=reason,
+                    delete_profile_dir=False,
+                ),
+                request_id=f"reconcile-stop-{instance_id}",
+                deadline_seconds=10.0,
+            )
+            stop_ok = stop_res.ok
+        except (AppError, Exception):
+            stop_ok = False
 
     if stop_ok:
         refreshed_inst = await session.get(BrowserInstance, instance_id)
@@ -980,7 +1231,7 @@ async def reconcile_uncertain_create(
             refreshed_inst.stopped_at = done_now
             refreshed_inst.cleanup_pending = False
             refreshed_inst.updated_at = done_now
-        if del_dir:
+        if del_dir and dir_deleted_ok:
             refreshed_prof = await session.get(BrowserProfile, profile_id)
             if refreshed_prof is not None:
                 refreshed_prof.status = ProfileStatus.DELETED.value
@@ -1032,12 +1283,34 @@ def install_auth_lease_revocation_hook() -> None:
     async def _revoke_principal_leases(
         session: AsyncSession, principal_id: str, reason: str
     ) -> list[str]:
-        rows = (
+        peek_rows = (
             await session.execute(
-                select(Lease).where(
+                select(Lease.id, Lease.instance_id).where(
                     Lease.principal_id == principal_id,
                     Lease.state.in_([LeaseState.ACTIVE.value, LeaseState.GRACE.value]),
                 )
+            )
+        ).all()
+        if not peek_rows:
+            return []
+        inst_ids = sorted({r[1] for r in peek_rows})
+        await session.execute(
+            select(BrowserInstance)
+            .where(BrowserInstance.id.in_(inst_ids))
+            .order_by(BrowserInstance.id.asc())
+            .with_for_update()
+            .execution_options(populate_existing=True)
+        )
+        rows = (
+            await session.execute(
+                select(Lease)
+                .where(
+                    Lease.principal_id == principal_id,
+                    Lease.state.in_([LeaseState.ACTIVE.value, LeaseState.GRACE.value]),
+                )
+                .order_by(Lease.id.asc())
+                .with_for_update()
+                .execution_options(populate_existing=True)
             )
         ).scalars().all()
         now = datetime.now(UTC)
@@ -1102,6 +1375,7 @@ async def issue_connect_ticket(
     gateway_id: str,
     public_base_url: str,
     ticket_ttl_seconds: int = 60,
+    reconnect_grace_seconds: int = 60,
     pepper: str,
     idempotency_key: str | None = None,
     now: datetime | None = None,
@@ -1110,12 +1384,16 @@ async def issue_connect_ticket(
     lease = await session.get(Lease, lease_id)
     if lease is None or lease.principal_id != ctx.principal.id:
         raise AppError(ErrorCode.NOT_FOUND, "Lease not found")
-    if lease.state not in {LeaseState.ACTIVE.value, LeaseState.GRACE.value}:
+    cur_now = now or datetime.now(UTC)
+    if not is_lease_connectable(
+        lease,
+        now=cur_now,
+        reconnect_grace_seconds=reconnect_grace_seconds,
+    ):
         raise AppError(
             ErrorCode.LEASE_EXPIRED,
-            f"Connect ticket denied: lease is {lease.state}",
+            f"Connect ticket denied: lease is {lease.state} or grace window elapsed",
         )
-    cur_now = now or datetime.now(UTC)
     ticket_id = str(uuid.uuid4())
     if idempotency_key:
         raw_ticket, ticket_hash = derive_idempotent_connect_ticket(

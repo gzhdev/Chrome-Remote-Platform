@@ -264,15 +264,19 @@ async def api_stop_instance_admin(
                 deadline_seconds=15.0,
             )
         except AppError:
-            locked_inst.cleanup_pending = True
-            locked_inst.updated_at = datetime.now(UTC)
-            await session.commit()
+            err_inst = await session.get(BrowserInstance, instance_id, populate_existing=True)
+            if err_inst is not None and err_inst.state != InstanceState.STOPPED.value:
+                err_inst.cleanup_pending = True
+                err_inst.updated_at = datetime.now(UTC)
+                await session.commit()
             raise
 
         if not res.ok:
-            locked_inst.cleanup_pending = True
-            locked_inst.updated_at = datetime.now(UTC)
-            await session.commit()
+            err_inst = await session.get(BrowserInstance, instance_id, populate_existing=True)
+            if err_inst is not None and err_inst.state != InstanceState.STOPPED.value:
+                err_inst.cleanup_pending = True
+                err_inst.updated_at = datetime.now(UTC)
+                await session.commit()
             raise AppError(
                 res.error_code or ErrorCode.INTERNAL,
                 res.error_message or "Worker refused STOP_BROWSER",
@@ -335,10 +339,13 @@ async def api_restart_instance_admin(
 
     async def _run() -> tuple[int, dict[str, Any]]:
         inst = await authorize_instance_access(session, ctx, instance_id, require_admin=True)
+        profile_id_val = inst.profile_id
+        peek_node_id = inst.node_id
+        # Canonical lock order: BrowserProfile -> Node -> BrowserInstance (matching reconcile_node_snapshot)
         profile = (
             await session.execute(
                 select(BrowserProfile)
-                .where(BrowserProfile.id == inst.profile_id)
+                .where(BrowserProfile.id == profile_id_val)
                 .with_for_update()
                 .execution_options(populate_existing=True)
             )
@@ -361,6 +368,15 @@ async def api_restart_instance_admin(
                 ErrorCode.PROFILE_IN_USE,
                 f"Profile {profile.id} has an in-flight capacity reservation",
             )
+
+        node = (
+            await session.execute(
+                select(Node)
+                .where(Node.id == peek_node_id)
+                .with_for_update()
+                .execution_options(populate_existing=True)
+            )
+        ).scalar_one_or_none()
         locked_inst = (
             await session.execute(
                 select(BrowserInstance)
@@ -371,22 +387,25 @@ async def api_restart_instance_admin(
         ).scalar_one_or_none()
         if locked_inst is None:
             raise AppError(ErrorCode.NOT_FOUND, "Instance not found")
+        if locked_inst.node_id != peek_node_id:
+            node = (
+                await session.execute(
+                    select(Node)
+                    .where(Node.id == locked_inst.node_id)
+                    .with_for_update()
+                    .execution_options(populate_existing=True)
+                )
+            ).scalar_one_or_none()
         await _ensure_no_active_lease(session, locked_inst.id)
 
-        node = (
-            await session.execute(
-                select(Node)
-                .where(Node.id == locked_inst.node_id)
-                .with_for_update()
-                .execution_options(populate_existing=True)
-            )
-        ).scalar_one_or_none()
         if node is None or node.status != NodeState.ONLINE.value:
             raise AppError(
                 ErrorCode.NODE_OFFLINE,
                 f"Node {locked_inst.node_id} must be ONLINE to restart",
             )
 
+        locked_node_id = locked_inst.node_id
+        locked_gen = locked_inst.generation
         hub_client = get_hub_client(request)
         if locked_inst.state != InstanceState.STOPPED.value:
             locked_inst.state = InstanceState.STOPPING.value
@@ -395,35 +414,48 @@ async def api_restart_instance_admin(
             await session.commit()
             try:
                 stop_res = await hub_client.send_command(
-                    locked_inst.node_id,
+                    locked_node_id,
                     command_type=MessageType.STOP_BROWSER,
                     payload=StopBrowserPayload(
-                        instance_id=locked_inst.id,
-                        generation=locked_inst.generation,
+                        instance_id=instance_id,
+                        generation=locked_gen,
                         reason="admin_restart",
                         delete_profile_dir=False,
                     ),
-                    request_id=f"restart-stop-{locked_inst.id}",
+                    request_id=f"restart-stop-{instance_id}",
                     deadline_seconds=15.0,
                 )
             except AppError:
-                locked_inst.cleanup_pending = True
-                locked_inst.updated_at = datetime.now(UTC)
-                await session.commit()
+                err_inst = await session.get(BrowserInstance, instance_id, populate_existing=True)
+                if err_inst is not None and err_inst.state != InstanceState.STOPPED.value:
+                    err_inst.cleanup_pending = True
+                    err_inst.updated_at = datetime.now(UTC)
+                    await session.commit()
                 raise
             if not stop_res.ok:
-                locked_inst.cleanup_pending = True
-                locked_inst.updated_at = datetime.now(UTC)
-                await session.commit()
+                err_inst = await session.get(BrowserInstance, instance_id, populate_existing=True)
+                if err_inst is not None and err_inst.state != InstanceState.STOPPED.value:
+                    err_inst.cleanup_pending = True
+                    err_inst.updated_at = datetime.now(UTC)
+                    await session.commit()
                 raise AppError(
                     stop_res.error_code or ErrorCode.INTERNAL,
                     stop_res.error_message or "Worker failed stopping instance prior to restart",
                 )
-            # Re-lock profile, instance, and node together so STOPPED -> RESERVATION has zero gap
+            # Re-lock BrowserProfile -> Node -> BrowserInstance in canonical order so STOPPED -> RESERVATION
+            # has zero gap and never deadlocks with reconcile_node_snapshot.
             profile = (
                 await session.execute(
                     select(BrowserProfile)
-                    .where(BrowserProfile.id == profile.id)
+                    .where(BrowserProfile.id == profile_id_val)
+                    .with_for_update()
+                    .execution_options(populate_existing=True)
+                )
+            ).scalar_one_or_none()
+            node = (
+                await session.execute(
+                    select(Node)
+                    .where(Node.id == locked_node_id)
                     .with_for_update()
                     .execution_options(populate_existing=True)
                 )
@@ -449,19 +481,11 @@ async def api_restart_instance_admin(
             }:
                 await session.commit()
                 raise AppError(ErrorCode.PROFILE_NOT_FOUND, "Profile not found")
-            node = (
-                await session.execute(
-                    select(Node)
-                    .where(Node.id == locked_inst.node_id)
-                    .with_for_update()
-                    .execution_options(populate_existing=True)
-                )
-            ).scalar_one_or_none()
             if node is None or node.status != NodeState.ONLINE.value:
                 await session.commit()
                 raise AppError(
                     ErrorCode.NODE_OFFLINE,
-                    f"Node {locked_inst.node_id} must be ONLINE to restart",
+                    f"Node {locked_node_id} must be ONLINE to restart",
                 )
 
         reserve_now = datetime.now(UTC)

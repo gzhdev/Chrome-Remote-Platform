@@ -41,6 +41,7 @@ from rbp_protocol.messages import (
     encode_control_message,
     is_compatible_version,
     parse_protocol_version,
+    protocol_supports_stop_profile_id,
 )
 from rbp_protocol.states import (
     ACTIVE_LEASE_STATES,
@@ -123,4 +124,5 @@ __all__ = [
     "http_status_for",
     "is_compatible_version",
     "parse_protocol_version",
+    "protocol_supports_stop_profile_id",
 ]

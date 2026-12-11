@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import contextlib
 import hashlib
 import uuid
 from datetime import UTC, datetime, timedelta
@@ -15,7 +14,6 @@ from rbp_protocol import (
     ErrorCode,
     GetBrowserPayload,
     InstanceState,
-    LeaseState,
     MessageType,
     PrincipalRole,
     ScreenshotPayload,
@@ -24,13 +22,18 @@ from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
 from rbp_control.audit.service import record_audit_event
-from rbp_control.auth.authz import authorize_capture, authorize_instance_access
+from rbp_control.auth.authz import (
+    authorize_capture,
+    authorize_instance_access,
+    get_administered_project_ids,
+)
 from rbp_control.auth.dependencies import AuthContext
 from rbp_control.auth.keys import generate_opaque_token, hash_secret
 from rbp_control.captures.storage import CaptureStore, generate_random_object_key
 from rbp_control.config import ControlSettings
 from rbp_control.db.models import BrowserInstance, BrowserProfile, Capture, Lease
 from rbp_control.errors import AppError
+from rbp_control.leases.service import is_lease_connectable
 from rbp_control.metrics import CAPTURE_SECONDS, CAPTURE_TOTAL
 from rbp_control.nodes.hub_client import HubClient
 
@@ -99,26 +102,60 @@ async def create_screenshot_capture(
     if max_height_px < 1 or max_height_px > 16384:
         raise AppError(ErrorCode.VALIDATION_FAILED, "max_height_px must be between 1 and 16384")
 
-    inst = await authorize_instance_access(session, ctx, instance_id, require_admin=False)
-    if inst.state not in {InstanceState.READY.value, InstanceState.BUSY.value}:
-        raise AppError(
-            ErrorCode.INVALID_STATE_TRANSITION,
-            f"Cannot screenshot instance in state {inst.state}",
+    inst = (
+        await session.execute(
+            select(BrowserInstance)
+            .where(BrowserInstance.id == instance_id)
+            .with_for_update()
+            .execution_options(populate_existing=True)
         )
+    ).scalar_one_or_none()
+    if inst is None:
+        raise AppError(ErrorCode.NOT_FOUND, "Instance not found")
 
     cur_now = now or datetime.now(UTC)
     profile = await session.get(BrowserProfile, inst.profile_id)
     active_states = [s.value for s in ACTIVE_LEASE_STATES]
     active_lease = (
         await session.execute(
-            select(Lease).where(Lease.instance_id == inst.id, Lease.state.in_(active_states))
+            select(Lease)
+            .where(Lease.instance_id == inst.id, Lease.state.in_(active_states))
+            .execution_options(populate_existing=True)
         )
     ).scalar_one_or_none()
-    if ctx.role == PrincipalRole.OPERATOR and (
-        active_lease is None or active_lease.principal_id != ctx.principal.id
+
+    # Authorize strictly against the SAME lease & instance generation snapshot written to Capture,
+    # using the same grace-deadline check as the CDP gateway.
+    # Only Platform Admin or Project Admin of THIS profile's project may skip the lease-owner check.
+    lease_connectable = active_lease is not None and is_lease_connectable(
+        active_lease,
+        now=cur_now,
+        reconnect_grace_seconds=settings.lease.reconnect_grace_seconds,
+    )
+    is_instance_admin = ctx.role == PrincipalRole.PLATFORM_ADMIN
+    if (
+        not is_instance_admin
+        and ctx.role == PrincipalRole.PROJECT_ADMIN
+        and profile is not None
+        and profile.project_id is not None
+    ):
+        admin_pids = await get_administered_project_ids(session, ctx.principal.id)
+        is_instance_admin = profile.project_id in admin_pids
+
+    if not is_instance_admin and (
+        not lease_connectable
+        or active_lease is None
+        or active_lease.principal_id != ctx.principal.id
     ):
         raise AppError(ErrorCode.NOT_FOUND, "Instance not found")
 
+    if inst.state not in {InstanceState.READY.value, InstanceState.BUSY.value}:
+        raise AppError(
+            ErrorCode.INVALID_STATE_TRANSITION,
+            f"Cannot screenshot instance in state {inst.state}",
+        )
+
+    bound_lease = active_lease if lease_connectable else None
     capture_id = str(uuid.uuid4())
     raw_token, token_hash = generate_opaque_token(settings.auth.server_pepper)
     upload_url = (
@@ -128,8 +165,8 @@ async def create_screenshot_capture(
         id=capture_id,
         instance_id=inst.id,
         target_id=target_id,
-        lease_id=active_lease.id if active_lease else None,
-        lease_epoch=active_lease.lease_epoch if active_lease else None,
+        lease_id=bound_lease.id if bound_lease else None,
+        lease_epoch=bound_lease.lease_epoch if bound_lease else None,
         instance_generation=inst.generation,
         requester_id=ctx.principal.id,
         project_id=profile.project_id if profile else None,
@@ -250,6 +287,7 @@ async def handle_capture_upload(
     max_upload_mb: int,
     capture_store: CaptureStore,
     pepper: str,
+    reconnect_grace_seconds: int = 60,
     now: datetime | None = None,
 ) -> Capture:
     """Validate single-use upload token, payload size, and SHA-256 integrity, then persist object."""
@@ -270,6 +308,7 @@ async def handle_capture_upload(
             update(Capture)
             .where(
                 Capture.id == capture_id,
+                Capture.state == CaptureState.PENDING.value,
                 Capture.upload_token_hash == token_hash,
                 Capture.upload_token_consumed_at.is_(None),
                 Capture.upload_token_expires_at > cur_now,
@@ -305,7 +344,11 @@ async def handle_capture_upload(
         lease = await session.get(Lease, cap.lease_id)
         if (
             lease is None
-            or lease.state not in {LeaseState.ACTIVE.value, LeaseState.GRACE.value}
+            or not is_lease_connectable(
+                lease,
+                now=cur_now,
+                reconnect_grace_seconds=reconnect_grace_seconds,
+            )
             or (cap.lease_epoch is not None and lease.lease_epoch != cap.lease_epoch)
             or (
                 inst is not None
@@ -349,6 +392,37 @@ async def fetch_capture_meta(
     cap = await authorize_capture(session, ctx, capture_id)
     if cap.state == CaptureState.EXPIRED.value:
         raise AppError(ErrorCode.NOT_FOUND, "Capture expired")
+    if cap.state == CaptureState.PENDING.value and cap.upload_token_expires_at is not None:
+        exp_aw = (
+            cap.upload_token_expires_at.replace(tzinfo=UTC)
+            if cap.upload_token_expires_at.tzinfo is None
+            else cap.upload_token_expires_at.astimezone(UTC)
+        )
+        cur_now = datetime.now(UTC)
+        if exp_aw <= cur_now:
+            await session.execute(
+                update(Capture)
+                .where(
+                    Capture.id == cap.id,
+                    Capture.state == CaptureState.PENDING.value,
+                    Capture.upload_token_expires_at <= cur_now,
+                )
+                .values(
+                    state=CaptureState.FAILED.value,
+                    error_code=ErrorCode.CAPTURE_TIMEOUT.value,
+                )
+            )
+            await session.commit()
+            fresh = (
+                await session.execute(
+                    select(Capture)
+                    .where(Capture.id == cap.id)
+                    .execution_options(populate_existing=True)
+                )
+            ).scalar_one_or_none()
+            if fresh is None or fresh.state == CaptureState.EXPIRED.value:
+                raise AppError(ErrorCode.NOT_FOUND, "Capture expired")
+            cap = fresh
     return cap
 
 
@@ -393,11 +467,27 @@ async def delete_capture(
     request_id: str,
     source_ip: str | None = None,
 ) -> Capture:
-    cap = await authorize_capture(session, ctx, capture_id)
+    await authorize_capture(session, ctx, capture_id)
+    cap = (
+        await session.execute(
+            select(Capture)
+            .where(Capture.id == capture_id)
+            .with_for_update()
+            .execution_options(populate_existing=True)
+        )
+    ).scalar_one_or_none()
+    if cap is None:
+        raise AppError(ErrorCode.NOT_FOUND, "Capture not found")
+    cur_now = datetime.now(UTC)
+    if cap.upload_token_consumed_at is None:
+        cap.upload_token_consumed_at = cur_now
     if cap.object_key:
-        with contextlib.suppress(Exception):
+        try:
             await capture_store.delete_object(cap.object_key)
-    cap.object_key = None
+            cap.object_key = None
+        except Exception:
+            # Preserve object_key so retention cleanup retries deletion once storage recovers
+            pass
     cap.state = CaptureState.EXPIRED.value
     await record_audit_event(
         session,
@@ -421,24 +511,67 @@ async def purge_expired_captures(
     capture_store: CaptureStore,
     now: datetime | None = None,
 ) -> int:
-    """Delete files and expire captures past expires_at."""
+    """Fail orphaned PENDING captures, delete files, and expire captures past expires_at."""
     cur_now = now or datetime.now(UTC)
-    expired_rows = (
-        await session.execute(
-            select(Capture).where(
-                Capture.state != CaptureState.EXPIRED.value,
-                Capture.expires_at <= cur_now,
+    # 1) Atomically mark orphaned PENDING captures whose upload token has already expired as FAILED
+    #    using a conditional UPDATE so concurrent COMPLETED/EXPIRED transitions are never overwritten.
+    timed_out_ids = list(
+        (
+            await session.execute(
+                update(Capture)
+                .where(
+                    Capture.state == CaptureState.PENDING.value,
+                    Capture.upload_token_expires_at <= cur_now,
+                )
+                .values(
+                    state=CaptureState.FAILED.value,
+                    error_code=ErrorCode.CAPTURE_TIMEOUT.value,
+                )
+                .returning(Capture.id)
             )
+        )
+        .scalars()
+        .all()
+    )
+    if timed_out_ids:
+        await session.execute(
+            select(Capture)
+            .where(Capture.id.in_(timed_out_ids))
+            .execution_options(populate_existing=True)
+        )
+
+    # 2) Expire captures past expires_at AND retry object deletion for EXPIRED rows with object_key
+    rows = (
+        await session.execute(
+            select(Capture)
+            .where(
+                (
+                    (Capture.state != CaptureState.EXPIRED.value)
+                    & (Capture.expires_at <= cur_now)
+                )
+                | (
+                    (Capture.state == CaptureState.EXPIRED.value)
+                    & Capture.object_key.is_not(None)
+                )
+            )
+            .execution_options(populate_existing=True)
         )
     ).scalars().all()
     count = 0
-    for cap in expired_rows:
+    for cap in rows:
+        was_not_expired = cap.state != CaptureState.EXPIRED.value
+        if cap.upload_token_consumed_at is None:
+            cap.upload_token_consumed_at = cur_now
         if cap.object_key:
-            with contextlib.suppress(Exception):
+            try:
                 await capture_store.delete_object(cap.object_key)
-        cap.object_key = None
+                cap.object_key = None
+            except Exception:
+                # Keep object_key intact so a later retention pass retries deletion
+                pass
         cap.state = CaptureState.EXPIRED.value
-        count += 1
+        if was_not_expired or cap.object_key is None:
+            count += 1
     if count > 0:
         await record_audit_event(
             session,

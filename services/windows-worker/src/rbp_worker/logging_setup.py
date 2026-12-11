@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import logging
+import os
+from collections.abc import Iterable
 from datetime import UTC, datetime, timedelta
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
@@ -19,20 +21,38 @@ def cleanup_old_logs(
     *,
     retention_days: int = RETENTION_DAYS,
     now: datetime | None = None,
+    exclude_paths: Iterable[Path | str] | None = None,
 ) -> int:
-    """Remove rotated/instance log files older than retention_days based on mtime."""
+    """Remove rotated/instance log files older than retention_days, skipping active logs."""
     if not logs_dir.exists():
         return 0
+    excluded: set[str] = {
+        os.path.normcase(os.path.normpath(str((logs_dir / "worker.log").resolve())))
+    }
+    if exclude_paths is not None:
+        for p in exclude_paths:
+            try:
+                excluded.add(os.path.normcase(os.path.normpath(str(Path(p).resolve()))))
+            except (OSError, ValueError):
+                excluded.add(os.path.normcase(os.path.normpath(str(p))))
     cur_now = now or datetime.now(UTC)
     cutoff_ts = (cur_now - timedelta(days=retention_days)).timestamp()
     removed = 0
     for item in logs_dir.iterdir():
-        if item.is_file() and item.stat().st_mtime < cutoff_ts:
-            try:
+        if not item.is_file():
+            continue
+        try:
+            norm_item = os.path.normcase(os.path.normpath(str(item.resolve())))
+        except (OSError, ValueError):
+            norm_item = os.path.normcase(os.path.normpath(str(item)))
+        if norm_item in excluded:
+            continue
+        try:
+            if item.stat().st_mtime < cutoff_ts:
                 item.unlink()
                 removed += 1
-            except OSError:
-                pass
+        except OSError:
+            pass
     return removed
 
 

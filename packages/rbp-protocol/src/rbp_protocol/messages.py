@@ -13,7 +13,7 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_valida
 from rbp_protocol.errors import ErrorCode
 from rbp_protocol.states import InstanceState, ProfileMode
 
-PROTOCOL_VERSION = "1.0"
+PROTOCOL_VERSION = "1.1"
 SUPPORTED_MAJOR_VERSION = 1
 MAX_CONTROL_MESSAGE_BYTES = 256 * 1024  # 256 KiB
 
@@ -124,6 +124,7 @@ class CreateBrowserPayload(ProtocolModel):
 
 class StopBrowserPayload(ProtocolModel):
     instance_id: str
+    profile_id: str | None = None
     generation: int | None = Field(default=None, ge=1)
     reason: str = "requested"
     delete_profile_dir: bool = False
@@ -266,6 +267,17 @@ def is_compatible_version(version: str, expected_major: int = SUPPORTED_MAJOR_VE
     """Return True iff version parses as '<major>.<minor>' and major == expected_major."""
     major, _ = parse_protocol_version(version)
     return major == expected_major
+
+
+def protocol_supports_stop_profile_id(version: str | None) -> bool:
+    """Return True if a peer's protocol_version supports StopBrowserPayload.profile_id (>= 1.1)."""
+    if not version:
+        return False
+    try:
+        major, minor = parse_protocol_version(version)
+    except ValueError:
+        return False
+    return major == SUPPORTED_MAJOR_VERSION and minor >= 1
 
 
 class ProtocolError(ValueError):

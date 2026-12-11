@@ -406,6 +406,7 @@ async def api_create_connect_ticket(
             gateway_id=settings.service.gateway_id,
             public_base_url=settings.service.public_base_url,
             ticket_ttl_seconds=settings.cdp_gateway.ticket_ttl_seconds,
+            reconnect_grace_seconds=settings.lease.reconnect_grace_seconds,
             pepper=settings.auth.server_pepper,
             idempotency_key=idempotency_key,
             now=cur_now,

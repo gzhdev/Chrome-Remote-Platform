@@ -9,12 +9,10 @@ from typing import Any
 from rbp_protocol import (
     ErrorCode,
     InstanceState,
-    MessageType,
     PrincipalRole,
     ProfileAclRole,
     ProfileMode,
     ProfileStatus,
-    StopBrowserPayload,
 )
 from sqlalchemy import and_, delete, exists, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -31,7 +29,10 @@ from rbp_control.db.models import (
     ProfileAcl,
 )
 from rbp_control.errors import AppError
-from rbp_control.leases.service import ACTIVE_RESERVATION_STATUSES
+from rbp_control.leases.service import (
+    ACTIVE_RESERVATION_STATUSES,
+    dispatch_profile_dir_cleanup,
+)
 from rbp_control.nodes.hub_client import HubClient
 
 
@@ -341,7 +342,7 @@ async def delete_profile(
 
     now = datetime.now(UTC)
     home_node_id = profile.home_node_id
-    target_inst_id = last_inst.id if last_inst is not None else profile.id
+    last_inst_id = last_inst.id if last_inst is not None else None
 
     if hub_client is None or home_node_id is None:
         profile.status = ProfileStatus.DELETED.value
@@ -371,22 +372,16 @@ async def delete_profile(
     if hub_client is not None and home_node_id is not None:
         node = await session.get(Node, home_node_id)
         if node is not None and node.status != "OFFLINE":
-            deleted_ok = False
-            try:
-                res = await hub_client.send_command(
-                    home_node_id,
-                    command_type=MessageType.STOP_BROWSER,
-                    payload=StopBrowserPayload(
-                        instance_id=target_inst_id,
-                        reason="profile_deleted",
-                        delete_profile_dir=True,
-                    ),
-                    request_id=f"del-prof-{profile.id}",
-                    deadline_seconds=10.0,
-                )
-                deleted_ok = res.ok
-            except AppError:
-                deleted_ok = False
+            deleted_ok = await dispatch_profile_dir_cleanup(
+                hub_client.send_command,
+                node_id=home_node_id,
+                node_protocol_version=node.protocol_version,
+                last_instance_id=last_inst_id,
+                profile_id=profile.id,
+                reason="profile_deleted",
+                request_id=f"del-prof-{profile.id}",
+                deadline_seconds=10.0,
+            )
             if deleted_ok:
                 profile.status = ProfileStatus.DELETED.value
                 profile.deleted_at = datetime.now(UTC)

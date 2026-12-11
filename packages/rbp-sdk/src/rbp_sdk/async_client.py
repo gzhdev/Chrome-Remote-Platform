@@ -13,7 +13,13 @@ from typing import Any
 import httpx
 from rbp_protocol import ErrorCode
 
-from rbp_sdk.exceptions import LeaseExpiredError, RbpError, ResourceExhaustedError, exception_from_response
+from rbp_sdk.exceptions import (
+    CaptureTimeoutError,
+    LeaseExpiredError,
+    RbpError,
+    ResourceExhaustedError,
+    exception_from_response,
+)
 from rbp_sdk.models import (
     ScreenshotResult,
     SdkConfig,
@@ -118,6 +124,7 @@ class AsyncBrowserSession:
         full_page: bool = False,
         max_height_px: int = 16384,
         poll_interval_seconds: float = 0.5,
+        poll_timeout_seconds: float = 60.0,
     ) -> ScreenshotResult:
         resp = await self._client.post(
             f"/api/v1/instances/{self.instance_id}/targets/{target_id}/screenshots",
@@ -126,9 +133,35 @@ class AsyncBrowserSession:
         _raise_for_status(resp)
         cap = resp.json()
         cap_id = str(cap["id"])
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + max(0.0, poll_timeout_seconds)
         while cap.get("state") == "PENDING":
-            await asyncio.sleep(poll_interval_seconds)
-            r_poll = await self._client.get(f"/api/v1/captures/{cap_id}")
+            remaining = deadline - loop.time()
+            if remaining <= 0:
+                raise CaptureTimeoutError(
+                    ErrorCode.CAPTURE_TIMEOUT,
+                    f"Screenshot {cap_id} polling timed out after {poll_timeout_seconds}s",
+                )
+            await asyncio.sleep(min(poll_interval_seconds, remaining))
+            remaining_after_sleep = deadline - loop.time()
+            if remaining_after_sleep <= 0:
+                raise CaptureTimeoutError(
+                    ErrorCode.CAPTURE_TIMEOUT,
+                    f"Screenshot {cap_id} polling timed out after {poll_timeout_seconds}s",
+                )
+            try:
+                r_poll = await asyncio.wait_for(
+                    self._client.get(
+                        f"/api/v1/captures/{cap_id}",
+                        timeout=remaining_after_sleep,
+                    ),
+                    timeout=remaining_after_sleep,
+                )
+            except (httpx.TimeoutException, TimeoutError) as exc:
+                raise CaptureTimeoutError(
+                    ErrorCode.CAPTURE_TIMEOUT,
+                    f"Screenshot {cap_id} polling timed out after {poll_timeout_seconds}s",
+                ) from exc
             _raise_for_status(r_poll)
             cap = r_poll.json()
 

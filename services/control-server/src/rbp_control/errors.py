@@ -86,6 +86,27 @@ class RequestIdAndHttpsMiddleware(BaseHTTPMiddleware):
         t0 = time.monotonic()
         response = await call_next(request)
         elapsed = time.monotonic() - t0
+        refresh_cookies = getattr(request.state, "refresh_session_cookies", None)
+        if refresh_cookies is not None and not getattr(request.state, "session_logged_out", False):
+            session_val, csrf_val, max_age, is_prod = refresh_cookies
+            response.set_cookie(
+                key="rbp_session",
+                value=session_val,
+                httponly=True,
+                secure=is_prod,
+                samesite="strict",
+                max_age=max_age,
+                path="/",
+            )
+            response.set_cookie(
+                key="rbp_csrf",
+                value=csrf_val,
+                httponly=False,
+                secure=is_prod,
+                samesite="strict",
+                max_age=max_age,
+                path="/",
+            )
         response.headers["X-Request-Id"] = req_id
         route_obj = request.scope.get("route")
         route_tmpl = getattr(route_obj, "path", None) or "unmatched"

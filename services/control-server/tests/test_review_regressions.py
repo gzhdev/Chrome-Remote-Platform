@@ -137,7 +137,12 @@ class _OfflineHubStub(HubClient):
         self.calls.append({"node_id": node_id, "type": command_type.value, "payload": payload})
         if self.should_fail:
             raise AppError(ErrorCode.NODE_OFFLINE, "Node disconnected", retryable=True)
-        return CommandResultPayload(ok=True, command_type=command_type, data={})
+        data: dict[str, Any] = {}
+        if command_type == MessageType.STOP_BROWSER and getattr(
+            payload, "delete_profile_dir", False
+        ):
+            data["profile_dir_deleted"] = True
+        return CommandResultPayload(ok=True, command_type=command_type, data=data)
 
 
 @pytest.mark.asyncio
@@ -390,6 +395,13 @@ async def test_lease_grace_expiry_fencing_captures_and_audit_purge(tmp_path: Pat
             op_fresh = await s.get(Principal, op_id)
             assert op_fresh is not None
             ctx.principal = op_fresh
+            # Transition lease to valid ACTIVE before testing capture generation/epoch/retention
+            lease_for_cap = await s.get(Lease, grace_lease_id)
+            assert lease_for_cap is not None
+            lease_for_cap.state = LeaseState.ACTIVE.value
+            lease_for_cap.expires_at = now + timedelta(minutes=5)
+            lease_for_cap.grace_until = None
+            await s.commit()
 
             # #8 & #29: Capture binds generation/epoch, uses retention.capture_days, rejects stale upload
             stub_hub_ok = _OfflineHubStub(should_fail=False)
@@ -2795,6 +2807,3160 @@ async def test_round11_metrics_requires_admin_audit_scope_even_for_platform_admi
 
                 r_cookie_200 = await c.get("/metrics", cookies={"rbp_session": full_cookie})
                 assert r_cookie_200.status_code == 200
+    finally:
+        async with factory() as s:
+            await _cleanup_all(s)
+        await engine.dispose()
+
+
+
+@pytest.mark.asyncio
+async def test_round21_p1_fencing_node_creds_grant_lock_capture_auth_and_grace_deadline() -> None:
+    """Round 21 P1-1..P1-6: ephemeral stop, node cred revoke vs handshake/rotate, capture auth, grace."""
+    import uuid
+
+    from rbp_control.auth.keys import hash_secret
+    from rbp_control.captures.service import create_screenshot_capture
+    from rbp_control.leases.service import (
+        complete_lease_fencing,
+        is_lease_connectable,
+        issue_connect_ticket,
+    )
+    from rbp_control.nodes.service import (
+        begin_node_connection,
+        create_enroll_token,
+        enroll_node,
+        revoke_node_credentials,
+        rotate_node_credential,
+    )
+
+    cfg = ControlSettings()
+    engine, factory = create_engine_and_factory(cfg.database_url)
+    now = datetime.now(UTC)
+
+    try:
+        async with factory() as s:
+            await _cleanup_all(s)
+            adm = await create_principal(
+                s, name="r21-adm", principal_type=PrincipalType.USER, role=PrincipalRole.PLATFORM_ADMIN
+            )
+            p_admin_b = await create_principal(
+                s, name="r21-pa-b", principal_type=PrincipalType.USER, role=PrincipalRole.PROJECT_ADMIN
+            )
+            op_a = await create_principal(
+                s, name="r21-op-a", principal_type=PrincipalType.USER, role=PrincipalRole.OPERATOR
+            )
+            proj_a = Project(id=str(uuid.uuid4()), name="r21-proj-a", owner_id=adm.id)
+            proj_b = Project(id=str(uuid.uuid4()), name="r21-proj-b", owner_id=adm.id)
+            s.add_all([proj_a, proj_b])
+            await s.flush()
+            s.add(
+                ProjectMember(
+                    project_id=proj_b.id,
+                    principal_id=p_admin_b.id,
+                    role=PrincipalRole.PROJECT_ADMIN.value,
+                )
+            )
+
+            # Enroll node for P1-2 & P1-3
+            _tok_rec, raw_enroll = await create_enroll_token(
+                s,
+                created_by=adm.id,
+                pepper=cfg.auth.server_pepper,
+                display_name="r21-node",
+                ttl_hours=24,
+            )
+            node, _cred_rec, raw_node_cred = await enroll_node(
+                s,
+                enroll_token=raw_enroll,
+                pepper=cfg.auth.server_pepper,
+                credential_ttl_days=30,
+                requested_name="r21-node",
+            )
+            node_cred_hash = hash_secret(cfg.auth.server_pepper, raw_node_cred)
+            await s.commit()
+
+            # P1-2 & P1-3: Revoke node credentials, then verify begin_node_connection & rotate fail
+            await revoke_node_credentials(
+                s,
+                node_id=node.id,
+                actor_id=adm.id,
+                request_id="r21-revoke-node",
+            )
+            await s.commit()
+
+            from rbp_protocol import NodeHelloPayload
+
+            hello = NodeHelloPayload(
+                worker_version="0.1.0",
+                protocol_version="1.0",
+                os_version="Windows-11",
+                chrome_version="135.0",
+                windows_session_id=1,
+                windows_username="worker",
+                interactive_session=True,
+                cpu_cores=8,
+                total_memory_mb=16384,
+                max_instances=4,
+            )
+            with pytest.raises(AppError) as exc_hello:
+                await begin_node_connection(
+                    s,
+                    node_id=node.id,
+                    hello=hello,
+                    credential_hash=node_cred_hash,
+                    now=now,
+                )
+            assert exc_hello.value.code == ErrorCode.UNAUTHENTICATED
+
+            with pytest.raises(AppError) as exc_rot:
+                await rotate_node_credential(
+                    s,
+                    node_id=node.id,
+                    pepper=cfg.auth.server_pepper,
+                    ttl_days=30,
+                    grace_seconds=60,
+                    initiating_credential_hash=node_cred_hash,
+                    now=now,
+                )
+            assert exc_rot.value.code == ErrorCode.UNAUTHENTICATED
+            node_id = node.id
+            op_a_id = op_a.id
+            proj_a_id = proj_a.id
+            p_admin_b_id = p_admin_b.id
+            await s.rollback()
+            p_admin_b = await s.get(Principal, p_admin_b_id)
+            op_a = await s.get(Principal, op_a_id)
+            assert p_admin_b is not None and op_a is not None
+
+            # P1-1: complete_lease_fencing(hub_client=None) without ephemeral_stop_confirmed
+            # MUST keep ephemeral instance STOPPING + cleanup_pending=True (not STOPPED/DELETED)
+            eph_prof = BrowserProfile(
+                id=str(uuid.uuid4()),
+                name="r21-eph",
+                mode=ProfileMode.EPHEMERAL.value,
+                status=ProfileStatus.ACTIVE.value,
+                owner_id=op_a_id,
+                project_id=proj_a_id,
+                home_node_id=node_id,
+            )
+            eph_inst = BrowserInstance(
+                id=str(uuid.uuid4()),
+                node_id=node_id,
+                profile_id=eph_prof.id,
+                generation=1,
+                state=InstanceState.BUSY.value,
+                fenced_epoch=1,
+                next_lease_epoch=2,
+            )
+            eph_lease = Lease(
+                id=str(uuid.uuid4()),
+                instance_id=eph_inst.id,
+                principal_id=op_a_id,
+                profile_id=eph_prof.id,
+                node_id=node_id,
+                instance_generation=1,
+                lease_epoch=1,
+                state=LeaseState.RELEASING.value,
+                expires_at=now + timedelta(minutes=5),
+            )
+            s.add(eph_prof)
+            await s.flush()
+            s.add(eph_inst)
+            await s.flush()
+            s.add(eph_lease)
+            await s.commit()
+
+            await complete_lease_fencing(
+                s,
+                lease_id=eph_lease.id,
+                hub_client=None,
+                ephemeral_stop_confirmed=False,
+                now=now,
+            )
+            await s.commit()
+            refreshed_inst = await s.get(BrowserInstance, eph_inst.id)
+            refreshed_prof = await s.get(BrowserProfile, eph_prof.id)
+            assert refreshed_inst is not None
+            assert refreshed_inst.state == InstanceState.STOPPING.value
+            assert refreshed_inst.cleanup_pending is True
+            assert refreshed_prof is not None
+            assert refreshed_prof.status == ProfileStatus.DELETING.value
+
+            # P1-5: PROJECT_ADMIN of proj_b MUST NOT screenshot an instance in proj_a leased to op_a
+            pers_prof = BrowserProfile(
+                id=str(uuid.uuid4()),
+                name="r21-pers-a",
+                mode=ProfileMode.PERSISTENT.value,
+                status=ProfileStatus.ACTIVE.value,
+                owner_id=op_a_id,
+                project_id=proj_a_id,
+                home_node_id=node_id,
+            )
+            pers_inst = BrowserInstance(
+                id=str(uuid.uuid4()),
+                node_id=node_id,
+                profile_id=pers_prof.id,
+                generation=1,
+                state=InstanceState.BUSY.value,
+                next_lease_epoch=2,
+            )
+            pers_lease = Lease(
+                id=str(uuid.uuid4()),
+                instance_id=pers_inst.id,
+                principal_id=op_a_id,
+                profile_id=pers_prof.id,
+                node_id=node_id,
+                instance_generation=1,
+                lease_epoch=1,
+                state=LeaseState.ACTIVE.value,
+                expires_at=now + timedelta(minutes=5),
+            )
+            s.add(pers_prof)
+            await s.flush()
+            s.add(pers_inst)
+            await s.flush()
+            s.add(pers_lease)
+            await s.commit()
+
+            pa_b_ctx = AuthContext(
+                principal=p_admin_b,
+                role=PrincipalRole.PROJECT_ADMIN,
+                effective_scopes=frozenset({"browser:screenshot"}),
+                auth_method="api_key",
+            )
+            with pytest.raises(AppError) as exc_cap:
+                await create_screenshot_capture(
+                    s,
+                    pa_b_ctx,
+                    instance_id=pers_inst.id,
+                    target_id="t1",
+                    full_page=False,
+                    max_height_px=2000,
+                    fmt="png",
+                    settings=cfg,
+                    hub_client=None,  # type: ignore[arg-type]
+                    db_engine=engine,
+                    request_id="r21-cap-deny",
+                    now=now,
+                )
+            assert exc_cap.value.code == ErrorCode.NOT_FOUND
+
+            # P1-6: ACTIVE lease past actual grace window MUST be rejected by is_lease_connectable
+            # and issue_connect_ticket even if scanner hasn't transitioned its state yet.
+            pers_lease.expires_at = now - timedelta(seconds=120)
+            pers_lease.grace_until = None
+            await s.commit()
+            assert is_lease_connectable(pers_lease, now=now, reconnect_grace_seconds=60) is False
+            op_a_ctx = AuthContext(
+                principal=op_a,
+                role=PrincipalRole.OPERATOR,
+                effective_scopes=frozenset({"browser:acquire"}),
+                auth_method="api_key",
+            )
+            with pytest.raises(AppError) as exc_tkt:
+                await issue_connect_ticket(
+                    s,
+                    op_a_ctx,
+                    lease_id=pers_lease.id,
+                    gateway_id="gw-1",
+                    public_base_url="https://rbp.local",
+                    reconnect_grace_seconds=60,
+                    pepper=cfg.auth.server_pepper,
+                    now=now,
+                )
+            assert exc_tkt.value.code == ErrorCode.LEASE_EXPIRED
+    finally:
+        async with factory() as s:
+            await _cleanup_all(s)
+        await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_round21_p2_captures_config_readyz_and_cookie_refresh(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Round 21 P2-3, P2-4, P2-5, P2-7(server), P2-9, P2-11, P2-12."""
+    import uuid
+
+    from rbp_control.auth.keys import generate_opaque_token
+    from rbp_control.captures.service import (
+        delete_capture,
+        fetch_capture_meta,
+        handle_capture_upload,
+        purge_expired_captures,
+    )
+    from rbp_control.captures.storage import LocalCaptureStore
+    from rbp_control.health import get_required_alembic_heads
+    from rbp_protocol import CaptureState
+
+    # P2-11: Nested env var MUST override YAML config
+    yaml_file = tmp_path / "control.yaml"
+    yaml_file.write_text("service:\n  log_level: INFO\n  gateway_id: yaml-gw\n", encoding="utf-8")
+    monkeypatch.setenv("RBP_SERVICE__LOG_LEVEL", "DEBUG")
+    loaded_cfg = ControlSettings.from_yaml_and_env(yaml_file)
+    assert loaded_cfg.service.log_level == "DEBUG"
+    assert loaded_cfg.service.gateway_id == "yaml-gw"
+    monkeypatch.delenv("RBP_SERVICE__LOG_LEVEL", raising=False)
+
+    cfg = ControlSettings()
+    engine, factory = create_engine_and_factory(cfg.database_url)
+    app = create_api_app(cfg, db_engine=engine)
+    transport = httpx.ASGITransport(app=app)
+    now = datetime.now(UTC)
+
+    try:
+        # P2-12: /readyz returns 503 when alembic_version is behind required head
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as api:
+            r_ok = await api.get("/readyz")
+            assert r_ok.status_code == 200
+            monkeypatch.setattr(
+                "rbp_control.health.get_required_alembic_heads",
+                lambda: frozenset({"deadbeef9999"}),
+            )
+            r_old = await api.get("/readyz")
+            assert r_old.status_code == 503
+            assert r_old.json()["reason"] == "migration_outdated"
+            monkeypatch.setattr(
+                "rbp_control.health.get_required_alembic_heads", get_required_alembic_heads
+            )
+
+        async with factory() as s:
+            await _cleanup_all(s)
+            op1 = await create_principal(
+                s, name="r21-op1", principal_type=PrincipalType.USER, role=PrincipalRole.OPERATOR
+            )
+            op2 = await create_principal(
+                s, name="r21-op2", principal_type=PrincipalType.USER, role=PrincipalRole.OPERATOR
+            )
+            _, tok1 = await create_api_key(
+                s,
+                principal_id=op1.id,
+                pepper=cfg.auth.server_pepper,
+                scopes=["browser:screenshot", "browser:acquire"],
+            )
+            _, tok2 = await create_api_key(
+                s,
+                principal_id=op2.id,
+                pepper=cfg.auth.server_pepper,
+                scopes=["browser:screenshot", "browser:acquire"],
+            )
+            node = Node(
+                id="r21-node-2",
+                name="r21-node-2",
+                status=NodeState.ONLINE.value,
+                reported_max_instances=4,
+            )
+            prof = BrowserProfile(
+                id=str(uuid.uuid4()),
+                name="r21-prof-2",
+                mode=ProfileMode.PERSISTENT.value,
+                owner_id=op2.id,
+                home_node_id=node.id,
+            )
+            inst = BrowserInstance(
+                id=str(uuid.uuid4()),
+                node_id=node.id,
+                profile_id=prof.id,
+                generation=1,
+                state=InstanceState.BUSY.value,
+                next_lease_epoch=2,
+            )
+            lease2 = Lease(
+                id=str(uuid.uuid4()),
+                instance_id=inst.id,
+                principal_id=op2.id,
+                profile_id=prof.id,
+                node_id=node.id,
+                instance_generation=1,
+                lease_epoch=1,
+                state=LeaseState.ACTIVE.value,
+                expires_at=now + timedelta(minutes=5),
+            )
+            raw_up_tok, up_hash = generate_opaque_token(cfg.auth.server_pepper)
+            cap_op1 = Capture(
+                id=str(uuid.uuid4()),
+                instance_id=inst.id,
+                target_id="t1",
+                requester_id=op1.id,
+                upload_token_hash="h1",
+                upload_token_expires_at=now + timedelta(seconds=60),
+                format="png",
+                state=CaptureState.COMPLETED.value,
+                expires_at=now + timedelta(days=7),
+                created_at=now,
+            )
+            cap_op2_pending = Capture(
+                id=str(uuid.uuid4()),
+                instance_id=inst.id,
+                target_id="t2",
+                lease_id=lease2.id,
+                lease_epoch=1,
+                instance_generation=1,
+                requester_id=op2.id,
+                upload_token_hash=up_hash,
+                upload_token_expires_at=now + timedelta(seconds=60),
+                format="png",
+                state=CaptureState.PENDING.value,
+                expires_at=now + timedelta(days=7),
+                created_at=now,
+            )
+            cap_stale_pending = Capture(
+                id=str(uuid.uuid4()),
+                instance_id=inst.id,
+                target_id="t3",
+                requester_id=op2.id,
+                upload_token_hash="h3",
+                upload_token_expires_at=now - timedelta(seconds=10),
+                format="png",
+                state=CaptureState.PENDING.value,
+                expires_at=now + timedelta(days=7),
+                created_at=now - timedelta(minutes=5),
+            )
+            s.add(node)
+            await s.flush()
+            s.add(prof)
+            await s.flush()
+            s.add(inst)
+            await s.flush()
+            s.add(lease2)
+            await s.flush()
+            s.add_all([cap_op1, cap_op2_pending, cap_stale_pending])
+            await s.commit()
+
+            # P2-3: op2 listing captures on inst MUST NOT see op1's capture
+            async with httpx.AsyncClient(transport=transport, base_url="http://test") as api:
+                r_list = await api.get(
+                    f"/api/v1/instances/{inst.id}/captures",
+                    headers={"Authorization": f"Bearer {tok2}"},
+                )
+                assert r_list.status_code == 200
+                returned_ids = {c["id"] for c in r_list.json()}
+                assert cap_op1.id not in returned_ids
+                assert cap_op2_pending.id in returned_ids
+
+                # P2-9: Console session cookie Max-Age is refreshed on subsequent requests
+                r_login = await api.post("/api/v1/auth/session", json={"api_key": tok1})
+                assert r_login.status_code == 200
+                r_sess = await api.get("/api/v1/auth/session")
+                assert r_sess.status_code == 200
+                set_cookies = r_sess.headers.get_list("set-cookie")
+                assert any("rbp_session=" in c and "Max-Age=" in c for c in set_cookies)
+                assert any("rbp_csrf=" in c and "Max-Age=" in c for c in set_cookies)
+
+            # P2-4: Deleting a PENDING capture prevents late upload from resurrecting it
+            store = LocalCaptureStore(tmp_path / "caps")
+            op2_ctx = AuthContext(
+                principal=op2,
+                role=PrincipalRole.OPERATOR,
+                effective_scopes=frozenset({"browser:screenshot"}),
+                auth_method="api_key",
+            )
+            await delete_capture(
+                s, op2_ctx, capture_id=cap_op2_pending.id, capture_store=store, request_id="r21-del"
+            )
+            with pytest.raises(AppError) as exc_up:
+                await handle_capture_upload(
+                    s,
+                    capture_id=cap_op2_pending.id,
+                    upload_token=raw_up_tok,
+                    body=b"\x89PNG\r\n\x1a\n" + b"\x00" * 32,
+                    declared_sha256=None,
+                    width=10,
+                    height=10,
+                    truncated=False,
+                    max_upload_mb=10,
+                    capture_store=store,
+                    pepper=cfg.auth.server_pepper,
+                    now=now,
+                )
+            assert exc_up.value.code == ErrorCode.UNAUTHENTICATED
+
+            # P2-5: delete_object failure preserves object_key so purge_expired_captures retries
+            obj_key = "r21/test-retry.png"
+            await store.save_bytes(obj_key, b"pngdata")
+            cap_fail_del = Capture(
+                id=str(uuid.uuid4()),
+                instance_id=inst.id,
+                target_id="t4",
+                requester_id=op2.id,
+                upload_token_hash="h4",
+                upload_token_expires_at=now + timedelta(seconds=60),
+                format="png",
+                object_key=obj_key,
+                state=CaptureState.COMPLETED.value,
+                expires_at=now + timedelta(days=7),
+                created_at=now,
+            )
+            s.add(cap_fail_del)
+            await s.commit()
+
+            orig_del = store.delete_object
+            fail_flag = {"fail": True}
+
+            async def _flaky_del(k: str) -> None:
+                if fail_flag["fail"]:
+                    raise OSError("disk read-only")
+                await orig_del(k)
+
+            monkeypatch.setattr(store, "delete_object", _flaky_del)
+            await delete_capture(
+                s, op2_ctx, capture_id=cap_fail_del.id, capture_store=store, request_id="r21-del2"
+            )
+            reloaded = await s.get(Capture, cap_fail_del.id)
+            assert reloaded is not None
+            assert reloaded.state == CaptureState.EXPIRED.value
+            assert reloaded.object_key == obj_key  # preserved for retry!
+
+            fail_flag["fail"] = False
+            await purge_expired_captures(s, capture_store=store, now=now)
+            reloaded2 = await s.get(Capture, cap_fail_del.id)
+            assert reloaded2 is not None
+            assert reloaded2.object_key is None
+            assert await store.read_bytes(obj_key) is None
+
+            # P2-7 (server): Stale PENDING capture past upload_token_expires_at becomes FAILED
+            stale_meta = await fetch_capture_meta(s, op2_ctx, capture_id=cap_stale_pending.id)
+            assert stale_meta.state == CaptureState.FAILED.value
+            assert stale_meta.error_code == ErrorCode.CAPTURE_TIMEOUT.value
+    finally:
+        async with factory() as s:
+            await _cleanup_all(s)
+        await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_round22_p1_node_revoke_epoch_and_rotation_handoff() -> None:
+    """Round 22 P1-1 (revoke epoch + post-register/snapshot check) & P2-4 (consecutive WS rotations)."""
+    from rbp_control.nodes.service import (
+        begin_node_connection,
+        create_enroll_token,
+        enroll_node,
+        reconcile_node_snapshot,
+        revoke_node_credentials,
+        update_node_heartbeat,
+        verify_node_connection_active,
+    )
+    from rbp_protocol import HeartbeatPayload, RotateCredentialPayload
+
+    cfg = ControlSettings()
+    cfg.node.credential_rotation_grace_seconds = 30
+    engine, factory = create_engine_and_factory(cfg.database_url)
+    clock_box = {"now": datetime.now(UTC)}
+    registry = NodeConnectionRegistry(
+        offline_after_seconds=35,
+        clock=lambda: clock_box["now"],
+    )
+    hub_app = create_hub_app(cfg, db_engine=engine, registry=registry)
+
+    sock = socket.socket()
+    sock.bind(("127.0.0.1", 0))
+    hub_port = sock.getsockname()[1]
+    sock.close()
+    import uvicorn
+
+    server = uvicorn.Server(uvicorn.Config(hub_app, host="127.0.0.1", port=hub_port, log_level="warning"))
+    hub_task = asyncio.create_task(server.serve())
+    for _ in range(100):
+        if server.started:
+            break
+        await asyncio.sleep(0.05)
+
+    try:
+        async with factory() as s:
+            await _cleanup_all(s)
+            adm = await create_principal(
+                s, name="r22-adm", principal_type=PrincipalType.USER, role=PrincipalRole.PLATFORM_ADMIN
+            )
+            _, raw_enroll_1 = await create_enroll_token(
+                s, created_by=adm.id, pepper=cfg.auth.server_pepper, display_name="r22-node-rev"
+            )
+            node1, _, cred1 = await enroll_node(
+                s,
+                enroll_token=raw_enroll_1,
+                requested_name="r22-node-rev",
+                pepper=cfg.auth.server_pepper,
+                credential_ttl_days=30,
+                request_id="r22-enr1",
+                now=clock_box["now"],
+            )
+            _, raw_enroll_2 = await create_enroll_token(
+                s, created_by=adm.id, pepper=cfg.auth.server_pepper, display_name="r22-node-rot"
+            )
+            node2, _, cred2 = await enroll_node(
+                s,
+                enroll_token=raw_enroll_2,
+                requested_name="r22-node-rot",
+                pepper=cfg.auth.server_pepper,
+                credential_ttl_days=30,
+                request_id="r22-enr2",
+                now=clock_box["now"],
+            )
+            await s.commit()
+            node1_id = node1.id
+            node2_id = node2.id
+            cred1_hash = hash_secret(cfg.auth.server_pepper, cred1)
+
+            # P1-1: begin_node_connection succeeds, then admin revokes before register/snapshot
+            hello = NodeHelloPayload(
+                worker_version="1.0.0",
+                protocol_version="1.0",
+                os_version="Windows 11",
+                chrome_version="135.0.0.0",
+                windows_session_id=1,
+                windows_username="rbp",
+                interactive_session=True,
+                max_instances=4,
+                cpu_cores=8,
+                total_memory_mb=16384,
+            )
+            b_node = await begin_node_connection(
+                s, node_id=node1_id, hello=hello, credential_hash=cred1_hash, now=clock_box["now"]
+            )
+            old_epoch = b_node.connection_epoch
+            await s.commit()
+
+            rev_node = await revoke_node_credentials(
+                s,
+                node_id=node1_id,
+                actor_id=adm.id,
+                request_id="r22-rev",
+                now=clock_box["now"],
+            )
+            assert rev_node.connection_epoch == old_epoch + 1
+            assert rev_node.status == NodeState.OFFLINE.value
+            await s.commit()
+
+            # Post-register verification must reject stale epoch
+            with pytest.raises(AppError) as exc_verify:
+                await verify_node_connection_active(
+                    s,
+                    node_id=node1_id,
+                    expected_connection_epoch=old_epoch,
+                    credential_hash=cred1_hash,
+                    now=clock_box["now"],
+                )
+            assert exc_verify.value.code == ErrorCode.STALE_EPOCH
+
+            # Snapshot from revoked handshake must be rejected and NEVER flip OFFLINE -> ONLINE
+            with pytest.raises(AppError) as exc_snap:
+                await reconcile_node_snapshot(
+                    s,
+                    node_id=node1_id,
+                    snapshot=NodeSnapshotPayload(instances=[], active_tunnels=[]),
+                    request_id="r22-snap",
+                    expected_connection_epoch=old_epoch,
+                    credential_hash=cred1_hash,
+                    now=clock_box["now"],
+                )
+            assert exc_snap.value.code == ErrorCode.STALE_EPOCH
+            await s.rollback()
+
+            # Stale heartbeat must be ignored and keep node OFFLINE
+            hb_res = await update_node_heartbeat(
+                s,
+                node_id=node1_id,
+                payload=HeartbeatPayload(
+                    cpu_percent=10.0,
+                    memory_used_mb=1024,
+                    memory_available_mb=8192,
+                    disk_free_mb=100000,
+                    disk_free_percent=80.0,
+                    max_instances=4,
+                    instance_count=0,
+                    interactive_session=True,
+                ),
+                expected_connection_epoch=old_epoch,
+                now=clock_box["now"],
+            )
+            assert hb_res is None
+            refreshed_n1 = await s.get(Node, node1_id)
+            assert refreshed_n1 is not None and refreshed_n1.status == NodeState.OFFLINE.value
+
+        # P2-4: Long-lived control WS rotates credential TWICE, with 2nd rotation after cred1 grace expires
+        ws_url = f"ws://127.0.0.1:{hub_port}/ws/v1/nodes/control"
+        async with websockets.connect(
+            ws_url,
+            additional_headers={"Authorization": f"Bearer {cred2}"},
+        ) as ws:
+            await ws.send(
+                encode_control_message(
+                    build_envelope(
+                        MessageType.NODE_HELLO,
+                        node_id=node2_id,
+                        connection_epoch=0,
+                        payload=NodeHelloPayload(
+                            worker_version="1.0.0",
+                            protocol_version="1.1",
+                            os_version="Windows 11",
+                            chrome_version="135.0.0.0",
+                            windows_session_id=1,
+                            windows_username="rbp",
+                            interactive_session=True,
+                            max_instances=4,
+                            cpu_cores=8,
+                            total_memory_mb=16384,
+                        ),
+                    )
+                )
+            )
+            wel_env, _ = decode_control_message(await ws.recv())
+            assert wel_env.type == MessageType.NODE_WELCOME
+            ep2 = wel_env.connection_epoch
+
+            await ws.send(
+                encode_control_message(
+                    build_envelope(
+                        MessageType.NODE_SNAPSHOT,
+                        node_id=node2_id,
+                        connection_epoch=ep2,
+                        payload=NodeSnapshotPayload(instances=[], active_tunnels=[]),
+                    )
+                )
+            )
+            ack_env, _ = decode_control_message(await ws.recv())
+            assert ack_env.type == MessageType.SNAPSHOT_ACK
+
+            # First rotation
+            await ws.send(
+                encode_control_message(
+                    build_envelope(
+                        MessageType.ROTATE_CREDENTIAL,
+                        node_id=node2_id,
+                        connection_epoch=ep2,
+                        request_id="rot-1",
+                        payload=RotateCredentialPayload(reason="scheduled_1"),
+                    )
+                )
+            )
+            rot1_env, rot1_payload = decode_control_message(await ws.recv())
+            assert rot1_env.type == MessageType.COMMAND_RESULT
+            assert isinstance(rot1_payload, CommandResultPayload) and rot1_payload.ok is True
+            rotated_cred_1 = str(rot1_payload.data["node_credential"])
+            assert rotated_cred_1 != cred2
+
+            # Advance clock well beyond cred2's 30s grace window!
+            clock_box["now"] = clock_box["now"] + timedelta(seconds=120)
+
+            # Second rotation on the SAME persistent WS must use rotated_cred_1 and succeed!
+            await ws.send(
+                encode_control_message(
+                    build_envelope(
+                        MessageType.ROTATE_CREDENTIAL,
+                        node_id=node2_id,
+                        connection_epoch=ep2,
+                        request_id="rot-2",
+                        payload=RotateCredentialPayload(reason="scheduled_2"),
+                    )
+                )
+            )
+            rot2_env, rot2_payload = decode_control_message(await ws.recv())
+            assert rot2_env.type == MessageType.COMMAND_RESULT
+            assert isinstance(rot2_payload, CommandResultPayload) and rot2_payload.ok is True
+            assert str(rot2_payload.data["node_credential"]) != rotated_cred_1
+    finally:
+        server.should_exit = True
+        await hub_task
+        async with factory() as s:
+            await _cleanup_all(s)
+        await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_round22_p1_p2_scheduling_clock_profile_reload_and_fifo(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Round 22 P1-2 (lock order), P2-1 (post-lock clock), P2-2 (profile reload), P2-3 (FIFO)."""
+    from rbp_control.scheduling import service as sched_mod
+    from rbp_control.scheduling.service import (
+        _attempt_allocate_once,
+        _verify_grant_auth,
+        acquire_browser_lease,
+        dispatch_waiting_acquisitions,
+    )
+
+    cfg = ControlSettings()
+    engine, factory = create_engine_and_factory(cfg.database_url)
+    base_now = datetime.now(UTC)
+    hub_stub = _OfflineHubStub(should_fail=False)
+
+    try:
+        async with factory() as s:
+            await _cleanup_all(s)
+            op = await create_principal(
+                s, name="r22-op", principal_type=PrincipalType.USER, role=PrincipalRole.OPERATOR
+            )
+            k_exp, _ = await create_api_key(
+                s,
+                principal_id=op.id,
+                pepper=cfg.auth.server_pepper,
+                scopes=["browser:acquire", "profile:read"],
+                expires_at=base_now + timedelta(seconds=5),
+            )
+            k_good, _ = await create_api_key(
+                s,
+                principal_id=op.id,
+                pepper=cfg.auth.server_pepper,
+                scopes=["browser:acquire", "profile:read"],
+            )
+            node_a = Node(
+                id="node-r22-a",
+                name="node-r22-a",
+                status=NodeState.ONLINE.value,
+                reported_max_instances=4,
+            )
+            node_b = Node(
+                id="node-r22-b",
+                name="node-r22-b",
+                status=NodeState.ONLINE.value,
+                reported_max_instances=4,
+            )
+            prof_failover = BrowserProfile(
+                id="prof-r22-fo",
+                name="prof-r22-fo",
+                mode=ProfileMode.PERSISTENT.value,
+                owner_id=op.id,
+                home_node_id=None,
+            )
+            prof_fifo = BrowserProfile(
+                id="prof-r22-fifo",
+                name="prof-r22-fifo",
+                mode=ProfileMode.PERSISTENT.value,
+                owner_id=op.id,
+                home_node_id=node_b.id,
+            )
+            s.add_all([node_a, node_b])
+            await s.flush()
+            s.add_all([prof_failover, prof_fifo])
+            await s.flush()
+            inst_fifo = BrowserInstance(
+                id="inst-r22-fifo",
+                node_id=node_b.id,
+                profile_id=prof_fifo.id,
+                generation=1,
+                state=InstanceState.READY.value,
+            )
+            s.add(inst_fifo)
+            await s.commit()
+            op_id = op.id
+            k_exp_id = k_exp.id
+            k_good_id = k_good.id
+            node_a_id = node_a.id
+            node_b_id = node_b.id
+            prof_failover_id = prof_failover.id
+            prof_fifo_id = prof_fifo.id
+
+            # P2-1: _verify_grant_auth reads live clock AFTER acquiring locks
+            clock_calls = {"n": 0}
+
+            def _advancing_clock() -> datetime:
+                clock_calls["n"] += 1
+                # Key expires at base_now + 5s; by the time lock is acquired, clock is +10s
+                return base_now + timedelta(seconds=10)
+
+            with pytest.raises(AppError) as exc_exp:
+                await _verify_grant_auth(
+                    s,
+                    principal_id=op_id,
+                    profile_id=None,
+                    key_id=k_exp_id,
+                    session_id=None,
+                    now_fn=_advancing_clock,
+                    lock=True,
+                )
+            assert exc_exp.value.code == ErrorCode.UNAUTHENTICATED
+            assert clock_calls["n"] == 1
+            await s.rollback()
+
+            # P2-2: Candidate node becomes draining right before FOR UPDATE -> rollback() happens,
+            # next attempt MUST reload BrowserProfile without MissingGreenlet and succeed on node_b!
+            orig_eval = sched_mod._evaluate_candidate_nodes
+            flipped = {"done": False}
+
+            async def _eval_then_drain_a(
+                sess: Any, **kwargs: Any
+            ) -> tuple[list[tuple[Node, int]], str, int]:
+                scored, reason, cnt = await orig_eval(sess, **kwargs)
+                if not flipped["done"] and scored:
+                    flipped["done"] = True
+                    # Put node_a first, then flip node_a draining in a separate committed tx
+                    scored.sort(key=lambda pair: 0 if pair[0].id == node_a_id else 1)
+                    async with factory() as mut_s:
+                        na = await mut_s.get(Node, node_a_id)
+                        assert na is not None
+                        na.draining = True
+                        await mut_s.commit()
+                return scored, reason, cnt
+
+            monkeypatch.setattr(sched_mod, "_evaluate_candidate_nodes", _eval_then_drain_a)
+            st_fo, lease_fo, _, fc_fo, _ = await _attempt_allocate_once(
+                s,
+                principal_id=op_id,
+                profile_id=prof_failover_id,
+                project_id=None,
+                reuse=True,
+                required_tags=[],
+                settings=cfg,
+                hub_client=hub_stub,
+                request_id="r22-fo-1",
+                key_id=k_good_id,
+                now=base_now,
+            )
+            monkeypatch.setattr(sched_mod, "_evaluate_candidate_nodes", orig_eval)
+            assert st_fo == "granted" and lease_fo is not None, f"got {st_fo} {fc_fo}"
+            assert lease_fo.node_id == node_b_id
+
+            # P2-3 & P1-2: Earlier WAITING request on prof_fifo must NOT be cut in front of by sync acquire!
+            acq_r1 = AcquisitionRequest(
+                id="acq-r22-r1",
+                principal_id=op_id,
+                profile_id=prof_fifo_id,
+                request_json={
+                    "profile_id": prof_fifo_id,
+                    "project_id": None,
+                    "reuse": True,
+                    "node_tags": [],
+                    "browser": "chrome",
+                    "request_id": "r22-r1",
+                    "key_id": k_good_id,
+                    "session_id": None,
+                },
+                state=AcquisitionState.WAITING.value,
+                deadline_at=base_now + timedelta(seconds=60),
+                created_at=base_now - timedelta(seconds=5),
+            )
+            s.add(acq_r1)
+            await s.commit()
+
+            op_loaded = await s.get(Principal, op_id)
+            assert op_loaded is not None
+            ctx_op = AuthContext(
+                principal=op_loaded,
+                role=PrincipalRole.OPERATOR,
+                effective_scopes=frozenset({"browser:acquire", "profile:read"}),
+                auth_method="api_key",
+                key_id=k_good_id,
+            )
+            # Sync acquire with wait_timeout=0 must NOT steal prof_fifo
+            with pytest.raises(AppError) as exc_cut:
+                await acquire_browser_lease(
+                    s,
+                    ctx_op,
+                    profile_id=prof_fifo_id,
+                    reuse=True,
+                    wait_timeout_seconds=0,
+                    node_tags=[],
+                    browser="chrome",
+                    settings=cfg,
+                    hub_client=hub_stub,
+                    request_id="r22-sync-cut",
+                    now=base_now,
+                )
+            assert exc_cut.value.code == ErrorCode.PROFILE_IN_USE
+            await s.rollback()
+
+            op_loaded2 = await s.get(Principal, op_id)
+            assert op_loaded2 is not None
+            ctx_op2 = AuthContext(
+                principal=op_loaded2,
+                role=PrincipalRole.OPERATOR,
+                effective_scopes=frozenset({"browser:acquire", "profile:read"}),
+                auth_method="api_key",
+                key_id=k_good_id,
+            )
+            # Sync acquire with wait_timeout>0 queues behind R1 (202 Accepted) instead of cutting in line
+            outcome_r2 = await acquire_browser_lease(
+                s,
+                ctx_op2,
+                profile_id=prof_fifo_id,
+                reuse=True,
+                wait_timeout_seconds=30,
+                node_tags=[],
+                browser="chrome",
+                settings=cfg,
+                hub_client=hub_stub,
+                request_id="r22-sync-q",
+                now=base_now,
+            )
+            assert outcome_r2.status_code == 202 and outcome_r2.acquisition_request is not None
+            r2_id = outcome_r2.acquisition_request.id
+
+            # Verify dispatch_waiting_acquisitions fulfills R1 first and pre-checks without FOR UPDATE lock
+            lock_flags: list[bool] = []
+            orig_verify = sched_mod._verify_grant_auth
+
+            async def _spy_verify(*args: Any, **kwargs: Any) -> datetime:
+                lock_flags.append(bool(kwargs.get("lock", True)))
+                return await orig_verify(*args, **kwargs)
+
+            monkeypatch.setattr(sched_mod, "_verify_grant_auth", _spy_verify)
+            stats = await dispatch_waiting_acquisitions(
+                s, settings=cfg, hub_client=hub_stub, now=base_now
+            )
+            monkeypatch.setattr(sched_mod, "_verify_grant_auth", orig_verify)
+            assert stats["fulfilled"] == 1
+            # First call (pre-check) MUST have lock=False; second call (final grant) MUST have lock=True
+            assert lock_flags[0] is False and lock_flags[1] is True
+
+            r1_after = await s.get(AcquisitionRequest, "acq-r22-r1")
+            r2_after = await s.get(AcquisitionRequest, r2_id)
+            assert r1_after is not None and r1_after.state == AcquisitionState.FULFILLED.value
+            assert r2_after is not None and r2_after.state == AcquisitionState.WAITING.value
+    finally:
+        async with factory() as s:
+            await _cleanup_all(s)
+        await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_round22_p2_captures_grace_conditional_timeout_and_cookie_refresh(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Round 22 P2-5 (conditional timeout), P2-6 (grace deadline), P2-8 (direct Response cookies)."""
+    import uuid
+
+    from rbp_control.captures import service as cap_mod
+    from rbp_control.captures.service import (
+        create_screenshot_capture,
+        fetch_capture_meta,
+        handle_capture_upload,
+    )
+    from rbp_control.captures.storage import LocalCaptureStore
+    from rbp_protocol import CaptureState
+
+    cfg = ControlSettings()
+    cfg.capture.storage_dir = str(tmp_path / "caps")
+    cfg.lease.reconnect_grace_seconds = 60
+    engine, factory = create_engine_and_factory(cfg.database_url)
+    app = create_api_app(cfg, db_engine=engine, hub_client=_OfflineHubStub(should_fail=False))
+    transport = httpx.ASGITransport(app=app)
+    now = datetime.now(UTC)
+
+    try:
+        async with factory() as s:
+            await _cleanup_all(s)
+            adm = await create_principal(
+                s, name="r22-cap-adm", principal_type=PrincipalType.USER, role=PrincipalRole.PLATFORM_ADMIN
+            )
+            op = await create_principal(
+                s, name="r22-cap-op", principal_type=PrincipalType.USER, role=PrincipalRole.OPERATOR
+            )
+            _, tok_op = await create_api_key(
+                s,
+                principal_id=op.id,
+                pepper=cfg.auth.server_pepper,
+                scopes=["browser:acquire", "browser:screenshot"],
+            )
+            node = Node(
+                id="node-r22-cap",
+                name="node-r22-cap",
+                status=NodeState.ONLINE.value,
+                reported_max_instances=4,
+            )
+            prof = BrowserProfile(
+                id="prof-r22-cap",
+                name="prof-r22-cap",
+                mode=ProfileMode.PERSISTENT.value,
+                owner_id=op.id,
+                home_node_id=node.id,
+            )
+            inst = BrowserInstance(
+                id="inst-r22-cap",
+                node_id=node.id,
+                profile_id=prof.id,
+                generation=1,
+                state=InstanceState.BUSY.value,
+            )
+            # Lease still marked ACTIVE in DB, but expires_at + 60s grace already elapsed!
+            stale_lease = Lease(
+                id="lease-r22-stale",
+                instance_id=inst.id,
+                principal_id=op.id,
+                profile_id=prof.id,
+                node_id=node.id,
+                instance_generation=1,
+                lease_epoch=1,
+                state=LeaseState.ACTIVE.value,
+                expires_at=now - timedelta(seconds=120),
+            )
+            s.add(node)
+            await s.flush()
+            s.add(prof)
+            await s.flush()
+            s.add(inst)
+            await s.flush()
+            s.add(stale_lease)
+            await s.commit()
+            inst_id = inst.id
+            stale_lease_id = stale_lease.id
+            op_id = op.id
+
+            op_ctx = AuthContext(
+                principal=op,
+                role=PrincipalRole.OPERATOR,
+                effective_scopes=frozenset({"browser:screenshot"}),
+                auth_method="api_key",
+            )
+            adm_ctx = AuthContext(
+                principal=adm,
+                role=PrincipalRole.PLATFORM_ADMIN,
+                effective_scopes=frozenset({"browser:screenshot"}),
+                auth_method="api_key",
+            )
+
+            # P2-6 (create): Operator rejected when lease is past grace deadline
+            with pytest.raises(AppError) as exc_create:
+                await create_screenshot_capture(
+                    s,
+                    op_ctx,
+                    instance_id=inst_id,
+                    target_id="t1",
+                    full_page=False,
+                    max_height_px=1000,
+                    fmt="png",
+                    settings=cfg,
+                    hub_client=_OfflineHubStub(should_fail=False),
+                    db_engine=engine,
+                    request_id="r22-op-shot",
+                    now=now,
+                )
+            assert exc_create.value.code == ErrorCode.NOT_FOUND
+
+            # P2-6 (create admin exception): Platform Admin can still screenshot even with un-swept lease
+            _, adm_cap = await create_screenshot_capture(
+                s,
+                adm_ctx,
+                instance_id=inst_id,
+                target_id="t1",
+                full_page=False,
+                max_height_px=1000,
+                fmt="png",
+                settings=cfg,
+                hub_client=_OfflineHubStub(should_fail=False),
+                db_engine=engine,
+                request_id="r22-adm-shot",
+                now=now,
+            )
+            assert adm_cap.lease_id is None
+
+            # P2-6 (upload): Upload bound to a lease whose grace deadline passed before upload -> STALE_EPOCH
+            raw_tok = "r22-up-tok-stale"
+            cap_bound = Capture(
+                id=str(uuid.uuid4()),
+                instance_id=inst_id,
+                target_id="t2",
+                lease_id=stale_lease_id,
+                lease_epoch=1,
+                instance_generation=1,
+                requester_id=op_id,
+                upload_token_hash=hash_secret(cfg.auth.server_pepper, raw_tok),
+                upload_token_expires_at=now + timedelta(seconds=60),
+                format="png",
+                state=CaptureState.PENDING.value,
+                expires_at=now + timedelta(days=7),
+                created_at=now,
+            )
+            s.add(cap_bound)
+            await s.commit()
+
+            store = LocalCaptureStore(tmp_path / "caps")
+            with pytest.raises(AppError) as exc_up_stale:
+                await handle_capture_upload(
+                    s,
+                    capture_id=cap_bound.id,
+                    upload_token=raw_tok,
+                    body=b"\x89PNG\r\n\x1a\n" + b"\x00" * 32,
+                    declared_sha256=None,
+                    width=10,
+                    height=10,
+                    truncated=False,
+                    max_upload_mb=10,
+                    capture_store=store,
+                    pepper=cfg.auth.server_pepper,
+                    reconnect_grace_seconds=60,
+                    now=now,
+                )
+            assert exc_up_stale.value.code == ErrorCode.STALE_EPOCH
+
+            # P2-5: Concurrent COMPLETED commit after fetch_capture_meta reads PENDING must NOT be overwritten
+            obj_key = "r22/concurrent-win.png"
+            png_bytes = b"\x89PNG\r\n\x1a\n" + b"\x01" * 24
+            await store.save_bytes(obj_key, png_bytes)
+            cap_race = Capture(
+                id=str(uuid.uuid4()),
+                instance_id=inst_id,
+                target_id="t3",
+                requester_id=op_id,
+                upload_token_hash="h-race",
+                upload_token_expires_at=now - timedelta(seconds=5),
+                format="png",
+                state=CaptureState.PENDING.value,
+                expires_at=now + timedelta(days=7),
+                created_at=now - timedelta(seconds=30),
+            )
+            s.add(cap_race)
+            await s.commit()
+            op_fresh = await s.get(Principal, op_id)
+            assert op_fresh is not None
+            op_ctx_fresh = AuthContext(
+                principal=op_fresh,
+                role=PrincipalRole.OPERATOR,
+                effective_scopes=frozenset({"browser:screenshot"}),
+                auth_method="api_key",
+            )
+
+            orig_auth_cap = cap_mod.authorize_capture
+
+            async def _auth_then_complete(sess: Any, ctx: Any, capture_id: str) -> Capture:
+                c = await orig_auth_cap(sess, ctx, capture_id)
+                # Simulate concurrent upload committing COMPLETED in another DB session right after read!
+                async with factory() as s2:
+                    c2 = await s2.get(Capture, capture_id)
+                    assert c2 is not None
+                    c2.state = CaptureState.COMPLETED.value
+                    c2.object_key = obj_key
+                    c2.size_bytes = len(png_bytes)
+                    await s2.commit()
+                return c
+
+            monkeypatch.setattr(cap_mod, "authorize_capture", _auth_then_complete)
+            meta_after = await fetch_capture_meta(s, op_ctx_fresh, capture_id=cap_race.id)
+            monkeypatch.setattr(cap_mod, "authorize_capture", orig_auth_cap)
+            assert meta_after.state == CaptureState.COMPLETED.value
+            assert meta_after.error_code is None
+
+            # P2-8: Direct Response (GET /captures/{id}/content) refreshes session cookies
+            async with httpx.AsyncClient(transport=transport, base_url="http://test") as api:
+                r_login = await api.post("/api/v1/auth/session", json={"api_key": tok_op})
+                assert r_login.status_code == 200
+                csrf_tok = r_login.json()["csrf_token"]
+
+                r_dl = await api.get(f"/api/v1/captures/{cap_race.id}/content")
+                assert r_dl.status_code == 200
+                assert r_dl.content == png_bytes
+                dl_cookies = r_dl.headers.get_list("set-cookie")
+                assert any("rbp_session=" in c and "Max-Age=" in c for c in dl_cookies)
+                assert any("rbp_csrf=" in c and "Max-Age=" in c for c in dl_cookies)
+
+                r_logout = await api.delete(
+                    "/api/v1/auth/session",
+                    headers={"X-CSRF-Token": csrf_tok},
+                )
+                assert r_logout.status_code == 204
+                out_cookies = r_logout.headers.get_list("set-cookie")
+                assert any("rbp_session=" in c and "Max-Age=0" in c for c in out_cookies)
+                assert not any(
+                    "rbp_session=" in c and "Max-Age=0" not in c and "Max-Age=" in c
+                    for c in out_cookies
+                )
+    finally:
+        await transport.aclose()
+        async with factory() as s:
+            await _cleanup_all(s)
+        await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_round23_p1_rollback_safe_sync_queue_and_dispatch(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Round 23 P1-1: Post-rollback scalar IDs prevent MissingGreenlet in sync acquire & queue dispatch."""
+    from rbp_control.scheduling import service as sched_mod
+    from rbp_control.scheduling.service import acquire_browser_lease, dispatch_waiting_acquisitions
+
+    cfg = ControlSettings()
+    engine, factory = create_engine_and_factory(cfg.database_url)
+    base_now = datetime.now(UTC)
+    hub_stub = _OfflineHubStub(should_fail=False)
+
+    try:
+        async with factory() as s:
+            await _cleanup_all(s)
+            op = await create_principal(
+                s, name="r23-p1-op", principal_type=PrincipalType.USER, role=PrincipalRole.OPERATOR
+            )
+            k_op, _ = await create_api_key(
+                s,
+                principal_id=op.id,
+                pepper=cfg.auth.server_pepper,
+                scopes=["browser:acquire", "profile:read"],
+            )
+            node = Node(
+                id="node-r23-1",
+                name="node-r23-1",
+                status=NodeState.ONLINE.value,
+                reported_max_instances=1,
+            )
+            s.add(node)
+            await s.flush()
+            # Existing WAITING ephemeral request while node has 1 free slot triggers rollback()
+            acq_existing = AcquisitionRequest(
+                id="acq-r23-wait-1",
+                principal_id=op.id,
+                profile_id=None,
+                request_json={
+                    "profile_id": None,
+                    "project_id": None,
+                    "reuse": True,
+                    "node_tags": [],
+                    "browser": "chrome",
+                    "request_id": "r23-w1",
+                    "key_id": k_op.id,
+                    "session_id": None,
+                },
+                state=AcquisitionState.WAITING.value,
+                deadline_at=base_now + timedelta(seconds=60),
+                created_at=base_now - timedelta(seconds=5),
+            )
+            s.add(acq_existing)
+            await s.commit()
+
+            ctx_op = AuthContext(
+                principal=op,
+                role=PrincipalRole.OPERATOR,
+                effective_scopes=frozenset({"browser:acquire", "profile:read"}),
+                auth_method="api_key",
+                key_id=k_op.id,
+            )
+            # 1) Sync acquire with wait_timeout_seconds > 0 hits rollback and MUST enqueue 202
+            outcome = await acquire_browser_lease(
+                s,
+                ctx_op,
+                profile_id=None,
+                reuse=True,
+                wait_timeout_seconds=30,
+                node_tags=[],
+                browser="chrome",
+                settings=cfg,
+                hub_client=hub_stub,
+                request_id="r23-sync-202",
+                now=base_now,
+            )
+            assert outcome.status_code == 202
+            assert outcome.acquisition_request is not None
+            queued_id = outcome.acquisition_request.id
+
+            # 2) Queue dispatch when node drains mid-lock triggers rollback() in _attempt_allocate_once;
+            #    dispatch_waiting_acquisitions MUST NOT raise MissingGreenlet on req_row.id or next item!
+            orig_eval = sched_mod._evaluate_candidate_nodes
+            flipped = {"done": False}
+
+            async def _eval_then_drain(
+                sess: Any, **kwargs: Any
+            ) -> tuple[list[tuple[Node, int]], str, int]:
+                scored, reason, cnt = await orig_eval(sess, **kwargs)
+                if not flipped["done"] and scored:
+                    flipped["done"] = True
+                    async with factory() as mut_s:
+                        n_row = await mut_s.get(Node, "node-r23-1")
+                        assert n_row is not None
+                        n_row.draining = True
+                        await mut_s.commit()
+                return scored, reason, cnt
+
+            monkeypatch.setattr(sched_mod, "_evaluate_candidate_nodes", _eval_then_drain)
+            stats = await dispatch_waiting_acquisitions(
+                s, settings=cfg, hub_client=hub_stub, now=base_now
+            )
+            monkeypatch.setattr(sched_mod, "_evaluate_candidate_nodes", orig_eval)
+            assert stats["fulfilled"] == 0
+            # Both requests remain cleanly WAITING (no unhandled exception aborted the loop)
+            r1 = await s.get(AcquisitionRequest, "acq-r23-wait-1", populate_existing=True)
+            r2 = await s.get(AcquisitionRequest, queued_id, populate_existing=True)
+            assert r1 is not None and r1.state == AcquisitionState.WAITING.value
+            assert r2 is not None and r2.state == AcquisitionState.WAITING.value
+    finally:
+        async with factory() as s:
+            await _cleanup_all(s)
+        await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_round23_p1_p2_revoked_ws_event_guard_heartbeat_recovery_and_lock_order() -> None:
+    """Round 23 P1-2 (stale WS reject + unregister), P2-1 (OFFLINE recovery), P2-2 (lock order)."""
+    from rbp_control.nodes.service import (
+        create_enroll_token,
+        enroll_node,
+        mark_stale_nodes_offline,
+        reconcile_node_snapshot,
+        revoke_node_credentials,
+        update_node_heartbeat,
+    )
+    from rbp_control.scheduling.service import _attempt_allocate_once
+    from rbp_protocol import HeartbeatPayload, InstanceEventPayload
+
+    cfg = ControlSettings()
+    engine, factory = create_engine_and_factory(cfg.database_url)
+    clock_box = {"now": datetime.now(UTC)}
+    registry = NodeConnectionRegistry(
+        offline_after_seconds=35,
+        clock=lambda: clock_box["now"],
+    )
+    hub_app = create_hub_app(cfg, db_engine=engine, registry=registry)
+
+    sock = socket.socket()
+    sock.bind(("127.0.0.1", 0))
+    hub_port = sock.getsockname()[1]
+    sock.close()
+    import uvicorn
+
+    server = uvicorn.Server(uvicorn.Config(hub_app, host="127.0.0.1", port=hub_port, log_level="warning"))
+    hub_task = asyncio.create_task(server.serve())
+    for _ in range(100):
+        if server.started:
+            break
+        await asyncio.sleep(0.05)
+
+    try:
+        async with factory() as s:
+            await _cleanup_all(s)
+            adm = await create_principal(
+                s, name="r23-adm", principal_type=PrincipalType.USER, role=PrincipalRole.PLATFORM_ADMIN
+            )
+            _, tok_enr1 = await create_enroll_token(
+                s, created_by=adm.id, pepper=cfg.auth.server_pepper, display_name="r23-ev-node"
+            )
+            node1, _, cred1 = await enroll_node(
+                s,
+                enroll_token=tok_enr1,
+                requested_name="r23-ev-node",
+                pepper=cfg.auth.server_pepper,
+                credential_ttl_days=30,
+                request_id="r23-enr1",
+                now=clock_box["now"],
+            )
+            _, tok_enr2 = await create_enroll_token(
+                s, created_by=adm.id, pepper=cfg.auth.server_pepper, display_name="r23-hb-node"
+            )
+            node2, _, cred2 = await enroll_node(
+                s,
+                enroll_token=tok_enr2,
+                requested_name="r23-hb-node",
+                pepper=cfg.auth.server_pepper,
+                credential_ttl_days=30,
+                request_id="r23-enr2",
+                now=clock_box["now"],
+            )
+            prof1 = BrowserProfile(
+                id="prof-r23-1",
+                name="prof-r23-1",
+                mode=ProfileMode.PERSISTENT.value,
+                owner_id=adm.id,
+                home_node_id=node1.id,
+            )
+            prof2 = BrowserProfile(
+                id="prof-r23-2",
+                name="prof-r23-2",
+                mode=ProfileMode.PERSISTENT.value,
+                owner_id=adm.id,
+                home_node_id=node2.id,
+            )
+            s.add_all([prof1, prof2])
+            await s.flush()
+            inst1 = BrowserInstance(
+                id="inst-r23-1",
+                node_id=node1.id,
+                profile_id=prof1.id,
+                generation=1,
+                state=InstanceState.BUSY.value,
+            )
+            inst2 = BrowserInstance(
+                id="inst-r23-2",
+                node_id=node2.id,
+                profile_id=prof2.id,
+                generation=1,
+                state=InstanceState.READY.value,
+            )
+            s.add_all([inst1, inst2])
+            await s.flush()
+            lease1 = Lease(
+                id="lease-r23-1",
+                instance_id=inst1.id,
+                principal_id=adm.id,
+                profile_id=prof1.id,
+                node_id=node1.id,
+                instance_generation=1,
+                lease_epoch=1,
+                state=LeaseState.ACTIVE.value,
+                expires_at=clock_box["now"] + timedelta(minutes=5),
+            )
+            s.add(lease1)
+            await s.commit()
+            adm_id = adm.id
+            node1_id = node1.id
+            node2_id = node2.id
+            cred2_hash = hash_secret(cfg.auth.server_pepper, cred2)
+
+        ws_url = f"ws://127.0.0.1:{hub_port}/ws/v1/nodes/control"
+
+        # 1) P1-2 (INSTANCE_EVENT): Revoke node1 in DB WITHOUT disconnect RPC -> event rejected & WS closed!
+        async with websockets.connect(
+            ws_url, additional_headers={"Authorization": f"Bearer {cred1}"}
+        ) as ws1:
+            await ws1.send(
+                encode_control_message(
+                    build_envelope(
+                        MessageType.NODE_HELLO,
+                        node_id=node1_id,
+                        connection_epoch=0,
+                        payload=NodeHelloPayload(
+                            worker_version="1.0.0",
+                            protocol_version="1.1",
+                            os_version="Windows 11",
+                            chrome_version="135.0.0.0",
+                            windows_session_id=1,
+                            windows_username="rbp",
+                            interactive_session=True,
+                            max_instances=4,
+                            cpu_cores=8,
+                            total_memory_mb=16384,
+                        ),
+                    )
+                )
+            )
+            wel1, _ = decode_control_message(await ws1.recv())
+            ep1 = wel1.connection_epoch
+            await ws1.send(
+                encode_control_message(
+                    build_envelope(
+                        MessageType.NODE_SNAPSHOT,
+                        node_id=node1_id,
+                        connection_epoch=ep1,
+                        payload=NodeSnapshotPayload(instances=[], active_tunnels=[]),
+                    )
+                )
+            )
+            await ws1.recv()  # SNAPSHOT_ACK
+
+            # Restore inst1/lease1 ACTIVE and revoke node1 WITHOUT disconnect RPC
+            async with factory() as s:
+                i1 = await s.get(BrowserInstance, "inst-r23-1")
+                l1 = await s.get(Lease, "lease-r23-1")
+                assert i1 is not None and l1 is not None
+                i1.state = InstanceState.BUSY.value
+                l1.state = LeaseState.ACTIVE.value
+                await revoke_node_credentials(
+                    s,
+                    node_id=node1_id,
+                    actor_id=adm_id,
+                    request_id="r23-rev-nodisc",
+                    now=clock_box["now"],
+                )
+                await s.commit()
+
+            # Old WS sends INSTANCE_EVENT(FAILED) -> MUST be rejected, inst1/lease1 untouched, WS closed 4401!
+            await ws1.send(
+                encode_control_message(
+                    build_envelope(
+                        MessageType.INSTANCE_EVENT,
+                        node_id=node1_id,
+                        connection_epoch=ep1,
+                        payload=InstanceEventPayload(
+                            instance_id="inst-r23-1",
+                            generation=1,
+                            state=InstanceState.FAILED,
+                            reason="spoofed_after_revoke",
+                        ),
+                    )
+                )
+            )
+            with pytest.raises(websockets.exceptions.ConnectionClosed) as exc_c1:
+                await asyncio.wait_for(ws1.recv(), timeout=5.0)
+            assert exc_c1.value.rcvd is not None and exc_c1.value.rcvd.code == 4401
+
+        assert registry.get(node1_id) is None
+        async with factory() as s:
+            i1_after = await s.get(BrowserInstance, "inst-r23-1")
+            l1_after = await s.get(Lease, "lease-r23-1")
+            assert i1_after is not None and i1_after.state == InstanceState.BUSY.value
+            assert l1_after is not None and l1_after.state == LeaseState.ACTIVE.value
+
+        # 2) P2-1 (heartbeat_timeout OFFLINE recovery) + P1-2 (HEARTBEAT rejected & unregistered after revoke)
+        async with websockets.connect(
+            ws_url, additional_headers={"Authorization": f"Bearer {cred2}"}
+        ) as ws2:
+            await ws2.send(
+                encode_control_message(
+                    build_envelope(
+                        MessageType.NODE_HELLO,
+                        node_id=node2_id,
+                        connection_epoch=0,
+                        payload=NodeHelloPayload(
+                            worker_version="1.0.0",
+                            protocol_version="1.1",
+                            os_version="Windows 11",
+                            chrome_version="135.0.0.0",
+                            windows_session_id=1,
+                            windows_username="rbp",
+                            interactive_session=True,
+                            max_instances=4,
+                            cpu_cores=8,
+                            total_memory_mb=16384,
+                        ),
+                    )
+                )
+            )
+            wel2, _ = decode_control_message(await ws2.recv())
+            ep2 = wel2.connection_epoch
+            await ws2.send(
+                encode_control_message(
+                    build_envelope(
+                        MessageType.NODE_SNAPSHOT,
+                        node_id=node2_id,
+                        connection_epoch=ep2,
+                        payload=NodeSnapshotPayload(instances=[], active_tunnels=[]),
+                    )
+                )
+            )
+            await ws2.recv()  # SNAPSHOT_ACK
+
+            # Watchdog marks node2 OFFLINE (heartbeat_timeout) due to DB lag while WS stays alive
+            async with factory() as s:
+                marked = await mark_stale_nodes_offline(
+                    s,
+                    offline_after_seconds=35,
+                    now=clock_box["now"] + timedelta(seconds=60),
+                )
+                await s.commit()
+                assert node2_id in marked
+                n2_off = await s.get(Node, node2_id, populate_existing=True)
+                assert n2_off is not None and n2_off.status == NodeState.OFFLINE.value
+
+            # Next valid HEARTBEAT on same WS recovers node2 from heartbeat_timeout OFFLINE -> ONLINE!
+            clock_box["now"] = clock_box["now"] + timedelta(seconds=65)
+            hb_payload = HeartbeatPayload(
+                cpu_percent=12.0,
+                memory_used_mb=1024,
+                memory_available_mb=8192,
+                disk_free_mb=100000,
+                disk_free_percent=80.0,
+                max_instances=4,
+                instance_count=0,
+                interactive_session=True,
+            )
+            await ws2.send(
+                encode_control_message(
+                    build_envelope(
+                        MessageType.HEARTBEAT,
+                        node_id=node2_id,
+                        connection_epoch=ep2,
+                        request_id="hb-recover",
+                        payload=hb_payload,
+                    )
+                )
+            )
+            ack_hb_env, _ = decode_control_message(await asyncio.wait_for(ws2.recv(), timeout=5.0))
+            assert ack_hb_env.type == MessageType.HEARTBEAT_ACK
+            async with factory() as s:
+                n2_rec = await s.get(Node, node2_id, populate_existing=True)
+                assert n2_rec is not None and n2_rec.status == NodeState.ONLINE.value
+                assert n2_rec.last_error is None
+
+            # P2-2: Concurrent snapshot reconcile and instance reuse share Node -> BrowserInstance lock order
+            async with factory() as s:
+                i2 = await s.get(BrowserInstance, "inst-r23-2")
+                assert i2 is not None
+                i2.state = InstanceState.READY.value
+                await s.commit()
+
+            async def _do_reconcile() -> None:
+                async with factory() as s_rec:
+                    await reconcile_node_snapshot(
+                        s_rec,
+                        node_id=node2_id,
+                        snapshot=NodeSnapshotPayload(instances=[], active_tunnels=[]),
+                        request_id="r23-rec-race",
+                        expected_connection_epoch=ep2,
+                        credential_hash=cred2_hash,
+                        now=clock_box["now"],
+                    )
+                    await s_rec.commit()
+
+            async def _do_reuse() -> tuple[str, Any, bool, str, dict[str, Any]]:
+                async with factory() as s_use:
+                    return await _attempt_allocate_once(
+                        s_use,
+                        principal_id=adm_id,
+                        profile_id="prof-r23-2",
+                        project_id=None,
+                        reuse=True,
+                        required_tags=[],
+                        settings=cfg,
+                        hub_client=_OfflineHubStub(should_fail=False),
+                        request_id="r23-use-race",
+                        now=clock_box["now"],
+                    )
+
+            # Both complete cleanly without PostgreSQL deadlock abort
+            await asyncio.gather(_do_reconcile(), _do_reuse())
+
+            # Now revoke node2 in DB WITHOUT disconnect RPC -> HEARTBEAT must unregister & close WS 4401!
+            async with factory() as s:
+                await revoke_node_credentials(
+                    s,
+                    node_id=node2_id,
+                    actor_id=adm_id,
+                    request_id="r23-rev-hb",
+                    now=clock_box["now"],
+                )
+                await s.commit()
+            prev_conn = registry.get(node2_id)
+            assert prev_conn is not None
+            prev_hb_ts = prev_conn.last_heartbeat_at
+            clock_box["now"] = clock_box["now"] + timedelta(seconds=10)
+            await ws2.send(
+                encode_control_message(
+                    build_envelope(
+                        MessageType.HEARTBEAT,
+                        node_id=node2_id,
+                        connection_epoch=ep2,
+                        request_id="hb-after-rev",
+                        payload=hb_payload,
+                    )
+                )
+            )
+            with pytest.raises(websockets.exceptions.ConnectionClosed) as exc_c2:
+                await asyncio.wait_for(ws2.recv(), timeout=5.0)
+            assert exc_c2.value.rcvd is not None and exc_c2.value.rcvd.code == 4401
+            assert prev_conn.last_heartbeat_at == prev_hb_ts
+            assert registry.get(node2_id) is None
+
+            # Direct update_node_heartbeat with revoked credential also returns None
+            async with factory() as s:
+                assert (
+                    await update_node_heartbeat(
+                        s,
+                        node_id=node2_id,
+                        payload=hb_payload,
+                        expected_connection_epoch=ep2,
+                        credential_hash=cred2_hash,
+                        now=clock_box["now"],
+                    )
+                    is None
+                )
+    finally:
+        server.should_exit = True
+        await hub_task
+        async with factory() as s:
+            await _cleanup_all(s)
+        await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_round24_p1_snapshot_fencing_lock_order_command_result_epoch_and_sync_sleep_locks() -> None:
+    """Round 24 P1-1 (snapshot vs fencing lock order), P1-2 (COMMAND_RESULT epoch), P2-1 (sync sleep lock)."""
+    from rbp_control.leases.service import complete_lease_fencing, release_lease
+    from rbp_control.nodes.service import (
+        create_enroll_token,
+        enroll_node,
+        reconcile_node_snapshot,
+        revoke_node_credentials,
+    )
+    from rbp_control.scheduling.service import acquire_browser_lease
+
+    cfg = ControlSettings()
+    cfg.scheduler.sync_wait_seconds = 2
+    engine, factory = create_engine_and_factory(cfg.database_url)
+    clock_box = {"now": datetime.now(UTC)}
+    registry = NodeConnectionRegistry(
+        offline_after_seconds=35,
+        clock=lambda: clock_box["now"],
+    )
+    hub_app = create_hub_app(cfg, db_engine=engine, registry=registry)
+
+    sock = socket.socket()
+    sock.bind(("127.0.0.1", 0))
+    hub_port = sock.getsockname()[1]
+    sock.close()
+    import uvicorn
+
+    server = uvicorn.Server(uvicorn.Config(hub_app, host="127.0.0.1", port=hub_port, log_level="warning"))
+    hub_task = asyncio.create_task(server.serve())
+    for _ in range(100):
+        if server.started:
+            break
+        await asyncio.sleep(0.05)
+
+    real_hub_client = HubClient(
+        hub_base_url=f"http://127.0.0.1:{hub_port}",
+        internal_token=cfg.internal.rpc_token,
+    )
+
+    try:
+        async with factory() as s:
+            await _cleanup_all(s)
+            adm = await create_principal(
+                s, name="r24-adm", principal_type=PrincipalType.USER, role=PrincipalRole.PLATFORM_ADMIN
+            )
+            _, tok_enr = await create_enroll_token(
+                s, created_by=adm.id, pepper=cfg.auth.server_pepper, display_name="r24-node"
+            )
+            node, _, node_cred = await enroll_node(
+                s,
+                enroll_token=tok_enr,
+                requested_name="r24-node",
+                pepper=cfg.auth.server_pepper,
+                credential_ttl_days=30,
+                request_id="r24-enr",
+                now=clock_box["now"],
+            )
+            prof_dl = BrowserProfile(
+                id="prof-r24-dl",
+                name="prof-r24-dl",
+                mode=ProfileMode.PERSISTENT.value,
+                owner_id=adm.id,
+                home_node_id=node.id,
+            )
+            prof_sync = BrowserProfile(
+                id="prof-r24-sync",
+                name="prof-r24-sync",
+                mode=ProfileMode.PERSISTENT.value,
+                owner_id=adm.id,
+                home_node_id=node.id,
+            )
+            s.add_all([prof_dl, prof_sync])
+            await s.flush()
+            inst_dl = BrowserInstance(
+                id="inst-r24-dl",
+                node_id=node.id,
+                profile_id=prof_dl.id,
+                generation=1,
+                state=InstanceState.BUSY.value,
+            )
+            inst_sync = BrowserInstance(
+                id="inst-r24-sync",
+                node_id=node.id,
+                profile_id=prof_sync.id,
+                generation=1,
+                state=InstanceState.BUSY.value,
+            )
+            s.add_all([inst_dl, inst_sync])
+            await s.flush()
+            lease_dl = Lease(
+                id="lease-r24-dl",
+                instance_id=inst_dl.id,
+                principal_id=adm.id,
+                profile_id=prof_dl.id,
+                node_id=node.id,
+                instance_generation=1,
+                lease_epoch=1,
+                state=LeaseState.RELEASING.value,
+                expires_at=clock_box["now"] + timedelta(minutes=5),
+            )
+            lease_sync = Lease(
+                id="lease-r24-sync",
+                instance_id=inst_sync.id,
+                principal_id=adm.id,
+                profile_id=prof_sync.id,
+                node_id=node.id,
+                instance_generation=1,
+                lease_epoch=1,
+                state=LeaseState.ACTIVE.value,
+                expires_at=clock_box["now"] + timedelta(minutes=5),
+            )
+            s.add_all([lease_dl, lease_sync])
+            await s.commit()
+            adm_id = adm.id
+            node_id = node.id
+            cred_hash = hash_secret(cfg.auth.server_pepper, node_cred)
+
+        # 1) P1-1: Concurrent reconcile_node_snapshot and complete_lease_fencing MUST NOT deadlock (40P01)
+        for idx in range(3):
+            async with factory() as s:
+                i_row = await s.get(BrowserInstance, "inst-r24-dl")
+                l_row = await s.get(Lease, "lease-r24-dl")
+                n_row = await s.get(Node, node_id)
+                assert i_row is not None and l_row is not None and n_row is not None
+                i_row.state = InstanceState.BUSY.value
+                i_row.fenced_epoch = 0
+                l_row.state = LeaseState.RELEASING.value
+                l_row.lease_epoch = idx + 1
+                n_row.status = NodeState.ONLINE.value
+                cur_ep = n_row.connection_epoch
+                await s.commit()
+
+            async def _run_snap(ep: int = cur_ep, i: int = idx) -> None:
+                async with factory() as s_snap:
+                    await reconcile_node_snapshot(
+                        s_snap,
+                        node_id=node_id,
+                        snapshot=NodeSnapshotPayload(instances=[], active_tunnels=[]),
+                        request_id=f"r24-snap-{i}",
+                        expected_connection_epoch=ep,
+                        credential_hash=cred_hash,
+                        now=clock_box["now"],
+                    )
+                    await s_snap.commit()
+
+            async def _run_fence() -> None:
+                async with factory() as s_fen:
+                    await complete_lease_fencing(
+                        s_fen,
+                        lease_id="lease-r24-dl",
+                        hub_client=_OfflineHubStub(should_fail=False),
+                        now=clock_box["now"],
+                    )
+                    await s_fen.commit()
+
+            await asyncio.gather(_run_snap(), _run_fence())
+
+        # 2) P2-1: Sync acquire retry sleep MUST release BrowserInstance/Node locks so release_lease succeeds
+        async with factory() as s:
+            n_row = await s.get(Node, node_id)
+            i_sync = await s.get(BrowserInstance, "inst-r24-sync")
+            l_sync = await s.get(Lease, "lease-r24-sync")
+            assert n_row is not None and i_sync is not None and l_sync is not None
+            n_row.status = NodeState.ONLINE.value
+            i_sync.state = InstanceState.BUSY.value
+            i_sync.fenced_epoch = 0
+            l_sync.state = LeaseState.ACTIVE.value
+            l_sync.lease_epoch = 1
+            await s.commit()
+
+        async def _sync_waiter() -> Any:
+            async with factory() as s_wait:
+                adm_w = await s_wait.get(Principal, adm_id)
+                assert adm_w is not None
+                ctx_w = AuthContext(
+                    principal=adm_w,
+                    role=PrincipalRole.PLATFORM_ADMIN,
+                    effective_scopes=frozenset({"browser:acquire", "profile:read"}),
+                    auth_method="api_key",
+                )
+                return await acquire_browser_lease(
+                    s_wait,
+                    ctx_w,
+                    profile_id="prof-r24-sync",
+                    reuse=True,
+                    wait_timeout_seconds=2,
+                    node_tags=[],
+                    browser="chrome",
+                    settings=cfg,
+                    hub_client=_OfflineHubStub(should_fail=False),
+                    request_id="r24-sync-wait",
+                    now=clock_box["now"],
+                )
+
+        wait_task = asyncio.create_task(_sync_waiter())
+        await asyncio.sleep(0.1)
+
+        # While waiter is sleeping in retry loop, NOWAIT lock on BrowserInstance MUST succeed immediately!
+        async with factory() as s_rel:
+            locked_id = (
+                await s_rel.execute(
+                    select(BrowserInstance.id)
+                    .where(BrowserInstance.id == "inst-r24-sync")
+                    .with_for_update(nowait=True)
+                )
+            ).scalar_one()
+            assert locked_id == "inst-r24-sync"
+            await s_rel.rollback()
+
+            adm_r = await s_rel.get(Principal, adm_id)
+            assert adm_r is not None
+            ctx_r = AuthContext(
+                principal=adm_r,
+                role=PrincipalRole.PLATFORM_ADMIN,
+                effective_scopes=frozenset({"browser:acquire"}),
+                auth_method="api_key",
+            )
+            rel_out = await release_lease(
+                s_rel,
+                ctx_r,
+                lease_id="lease-r24-sync",
+                hub_client=_OfflineHubStub(should_fail=False),
+                request_id="r24-rel-sync",
+                now=clock_box["now"],
+            )
+            assert rel_out.state == LeaseState.RELEASED.value
+
+        sync_outcome = await asyncio.wait_for(wait_task, timeout=4.0)
+        assert sync_outcome.status_code == 200 and sync_outcome.lease is not None
+
+        # 3) P1-2: Revoke node while CLOSE_TUNNEL is in-flight (no disconnect RPC) -> COMMAND_RESULT rejected!
+        ws_url = f"ws://127.0.0.1:{hub_port}/ws/v1/nodes/control"
+        async with websockets.connect(
+            ws_url, additional_headers={"Authorization": f"Bearer {node_cred}"}
+        ) as ws:
+            await ws.send(
+                encode_control_message(
+                    build_envelope(
+                        MessageType.NODE_HELLO,
+                        node_id=node_id,
+                        connection_epoch=0,
+                        payload=NodeHelloPayload(
+                            worker_version="1.0.0",
+                            protocol_version="1.1",
+                            os_version="Windows 11",
+                            chrome_version="135.0.0.0",
+                            windows_session_id=1,
+                            windows_username="rbp",
+                            interactive_session=True,
+                            max_instances=4,
+                            cpu_cores=8,
+                            total_memory_mb=16384,
+                        ),
+                    )
+                )
+            )
+            wel_env, _ = decode_control_message(await ws.recv())
+            ep = wel_env.connection_epoch
+            await ws.send(
+                encode_control_message(
+                    build_envelope(
+                        MessageType.NODE_SNAPSHOT,
+                        node_id=node_id,
+                        connection_epoch=ep,
+                        payload=NodeSnapshotPayload(instances=[], active_tunnels=[]),
+                    )
+                )
+            )
+            await ws.recv()  # SNAPSHOT_ACK
+
+            # Prepare BUSY instance + RELEASING lease that needs CLOSE_TUNNEL confirmation
+            async with factory() as s:
+                i_row = await s.get(BrowserInstance, "inst-r24-dl")
+                l_row = await s.get(Lease, "lease-r24-dl")
+                assert i_row is not None and l_row is not None
+                i_row.state = InstanceState.BUSY.value
+                i_row.fenced_epoch = 0
+                l_row.state = LeaseState.RELEASING.value
+                l_row.lease_epoch = 10
+                await s.commit()
+
+            async def _fence_via_real_hub() -> Lease:
+                async with factory() as s_f:
+                    res_l = await complete_lease_fencing(
+                        s_f,
+                        lease_id="lease-r24-dl",
+                        hub_client=real_hub_client,
+                        now=clock_box["now"],
+                    )
+                    await s_f.commit()
+                    return res_l
+
+            fence_task = asyncio.create_task(_fence_via_real_hub())
+            # Wait for Hub to send CLOSE_TUNNEL to the node WS
+            raw_cmd = await asyncio.wait_for(ws.recv(), timeout=5.0)
+            cmd_env, _ = decode_control_message(raw_cmd)
+            assert cmd_env.type == MessageType.CLOSE_TUNNEL
+
+            # Revoke credentials in DB WITHOUT calling hub.disconnect_node()!
+            async with factory() as s:
+                await revoke_node_credentials(
+                    s,
+                    node_id=node_id,
+                    actor_id=adm_id,
+                    request_id="r24-rev-inflight",
+                    now=clock_box["now"],
+                )
+                await s.commit()
+
+            # Old WS replies COMMAND_RESULT(ok=True) -> Hub MUST reject & close WS 4401!
+            await ws.send(
+                encode_control_message(
+                    build_envelope(
+                        MessageType.COMMAND_RESULT,
+                        node_id=node_id,
+                        connection_epoch=ep,
+                        request_id=cmd_env.request_id,
+                        payload=CommandResultPayload(
+                            ok=True,
+                            command_type=MessageType.CLOSE_TUNNEL,
+                            data={"fenced": True},
+                        ),
+                    )
+                )
+            )
+            with pytest.raises(websockets.exceptions.ConnectionClosed) as exc_closed:
+                await asyncio.wait_for(ws.recv(), timeout=5.0)
+            assert exc_closed.value.rcvd is not None and exc_closed.value.rcvd.code == 4401
+
+            fenced_lease = await asyncio.wait_for(fence_task, timeout=5.0)
+            assert fenced_lease.state == LeaseState.RELEASING.value
+            assert registry.get(node_id) is None
+            async with factory() as s:
+                i_after = await s.get(BrowserInstance, "inst-r24-dl")
+                assert i_after is not None and i_after.fenced_epoch == 0
+    finally:
+        server.should_exit = True
+        await hub_task
+        async with factory() as s:
+            await _cleanup_all(s)
+        await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_round25_p1_repeated_release_lock_order_and_midflight_drain_ephemeral_cleanup() -> None:
+    """Round 25 P1-1 (repeated release/revoke vs snapshot lock order) & P1-2 (drain cleanup unlock)."""
+    from rbp_control.leases.service import release_lease, revoke_lease
+    from rbp_control.nodes.service import (
+        create_enroll_token,
+        enroll_node,
+        reconcile_node_snapshot,
+    )
+    from rbp_control.scheduling.service import _attempt_allocate_once
+
+    cfg = ControlSettings()
+    engine, factory = create_engine_and_factory(cfg.database_url)
+    clock_box = {"now": datetime.now(UTC)}
+    registry = NodeConnectionRegistry(
+        offline_after_seconds=35,
+        clock=lambda: clock_box["now"],
+    )
+    hub_app = create_hub_app(cfg, db_engine=engine, registry=registry)
+
+    sock = socket.socket()
+    sock.bind(("127.0.0.1", 0))
+    hub_port = sock.getsockname()[1]
+    sock.close()
+    import uvicorn
+
+    server = uvicorn.Server(uvicorn.Config(hub_app, host="127.0.0.1", port=hub_port, log_level="warning"))
+    hub_task = asyncio.create_task(server.serve())
+    for _ in range(100):
+        if server.started:
+            break
+        await asyncio.sleep(0.05)
+
+    real_hub_client = HubClient(
+        hub_base_url=f"http://127.0.0.1:{hub_port}",
+        internal_token=cfg.internal.rpc_token,
+    )
+
+    try:
+        async with factory() as s:
+            await _cleanup_all(s)
+            adm = await create_principal(
+                s, name="r25-adm", principal_type=PrincipalType.USER, role=PrincipalRole.PLATFORM_ADMIN
+            )
+            _, tok_enr = await create_enroll_token(
+                s, created_by=adm.id, pepper=cfg.auth.server_pepper, display_name="r25-node"
+            )
+            node, _, node_cred = await enroll_node(
+                s,
+                enroll_token=tok_enr,
+                requested_name="r25-node",
+                pepper=cfg.auth.server_pepper,
+                credential_ttl_days=30,
+                request_id="r25-enr",
+                now=clock_box["now"],
+            )
+            prof = BrowserProfile(
+                id="prof-r25-1",
+                name="prof-r25-1",
+                mode=ProfileMode.PERSISTENT.value,
+                owner_id=adm.id,
+                home_node_id=node.id,
+            )
+            s.add(prof)
+            await s.flush()
+            inst = BrowserInstance(
+                id="inst-r25-1",
+                node_id=node.id,
+                profile_id=prof.id,
+                generation=1,
+                state=InstanceState.BUSY.value,
+            )
+            s.add(inst)
+            await s.flush()
+            lease = Lease(
+                id="lease-r25-1",
+                instance_id=inst.id,
+                principal_id=adm.id,
+                profile_id=prof.id,
+                node_id=node.id,
+                instance_generation=1,
+                lease_epoch=1,
+                state=LeaseState.RELEASING.value,
+                expires_at=clock_box["now"] + timedelta(minutes=5),
+            )
+            s.add(lease)
+            await s.commit()
+            adm_id = adm.id
+            node_id = node.id
+            cred_hash = hash_secret(cfg.auth.server_pepper, node_cred)
+
+        # 1) P1-1: Repeated release_lease / revoke_lease on RELEASING / REVOKING lease vs snapshot reconcile
+        for idx, state_val in enumerate([LeaseState.RELEASING.value, LeaseState.REVOKING.value]):
+            async with factory() as s:
+                i_row = await s.get(BrowserInstance, "inst-r25-1")
+                l_row = await s.get(Lease, "lease-r25-1")
+                n_row = await s.get(Node, node_id)
+                assert i_row is not None and l_row is not None and n_row is not None
+                i_row.state = InstanceState.BUSY.value
+                i_row.fenced_epoch = 0
+                l_row.state = state_val
+                l_row.lease_epoch = idx + 1
+                n_row.status = NodeState.ONLINE.value
+                cur_ep = n_row.connection_epoch
+                await s.commit()
+
+            async def _run_snap(ep: int = cur_ep, i: int = idx) -> None:
+                async with factory() as s_snap:
+                    await reconcile_node_snapshot(
+                        s_snap,
+                        node_id=node_id,
+                        snapshot=NodeSnapshotPayload(instances=[], active_tunnels=[]),
+                        request_id=f"r25-snap-{i}",
+                        expected_connection_epoch=ep,
+                        credential_hash=cred_hash,
+                        now=clock_box["now"],
+                    )
+                    await s_snap.commit()
+
+            async def _run_repeat_entry(use_revoke: bool = (state_val == LeaseState.REVOKING.value)) -> None:
+                async with factory() as s_op:
+                    if use_revoke:
+                        await revoke_lease(
+                            s_op,
+                            lease_id="lease-r25-1",
+                            reason="repeat_revoke",
+                            actor_type="principal",
+                            actor_id=adm_id,
+                            hub_client=_OfflineHubStub(should_fail=False),
+                            request_id="r25-rep-rev",
+                            now=clock_box["now"],
+                        )
+                    else:
+                        adm_p = await s_op.get(Principal, adm_id)
+                        assert adm_p is not None
+                        ctx_p = AuthContext(
+                            principal=adm_p,
+                            role=PrincipalRole.PLATFORM_ADMIN,
+                            effective_scopes=frozenset({"browser:acquire"}),
+                            auth_method="api_key",
+                        )
+                        await release_lease(
+                            s_op,
+                            ctx_p,
+                            lease_id="lease-r25-1",
+                            hub_client=_OfflineHubStub(should_fail=False),
+                            request_id="r25-rep-rel",
+                            now=clock_box["now"],
+                        )
+
+            await asyncio.gather(_run_snap(), _run_repeat_entry())
+
+        # 2) P1-2: Mid-flight Drain during ephemeral CREATE_BROWSER releases Node lock BEFORE STOP_BROWSER
+        ws_url = f"ws://127.0.0.1:{hub_port}/ws/v1/nodes/control"
+        async with websockets.connect(
+            ws_url, additional_headers={"Authorization": f"Bearer {node_cred}"}
+        ) as ws:
+            await ws.send(
+                encode_control_message(
+                    build_envelope(
+                        MessageType.NODE_HELLO,
+                        node_id=node_id,
+                        connection_epoch=0,
+                        payload=NodeHelloPayload(
+                            worker_version="1.0.0",
+                            protocol_version="1.1",
+                            os_version="Windows 11",
+                            chrome_version="135.0.0.0",
+                            windows_session_id=1,
+                            windows_username="rbp",
+                            interactive_session=True,
+                            max_instances=4,
+                            cpu_cores=8,
+                            total_memory_mb=16384,
+                        ),
+                    )
+                )
+            )
+            wel_env, _ = decode_control_message(await ws.recv())
+            ep = wel_env.connection_epoch
+            await ws.send(
+                encode_control_message(
+                    build_envelope(
+                        MessageType.NODE_SNAPSHOT,
+                        node_id=node_id,
+                        connection_epoch=ep,
+                        payload=NodeSnapshotPayload(instances=[], active_tunnels=[]),
+                    )
+                )
+            )
+            await ws.recv()  # SNAPSHOT_ACK
+
+            async def _alloc_ephemeral() -> tuple[str, Any, bool, str, dict[str, Any]]:
+                async with factory() as s_alloc:
+                    return await _attempt_allocate_once(
+                        s_alloc,
+                        principal_id=adm_id,
+                        profile_id=None,
+                        project_id=None,
+                        reuse=False,
+                        required_tags=[],
+                        settings=cfg,
+                        hub_client=real_hub_client,
+                        request_id="r25-eph-drain",
+                        now=clock_box["now"],
+                    )
+
+            alloc_task = asyncio.create_task(_alloc_ephemeral())
+
+            # Receive CREATE_BROWSER, flip node draining=True mid-flight, then ACK CREATE_BROWSER
+            raw_create = await asyncio.wait_for(ws.recv(), timeout=5.0)
+            create_env, create_payload = decode_control_message(raw_create)
+            assert create_env.type == MessageType.CREATE_BROWSER
+            created_inst_id = create_payload.instance_id  # type: ignore[union-attr]
+            created_prof_id = create_payload.profile_id  # type: ignore[union-attr]
+
+            async with factory() as s_drain:
+                n_d = await s_drain.get(Node, node_id)
+                assert n_d is not None
+                n_d.draining = True
+                await s_drain.commit()
+
+            await ws.send(
+                encode_control_message(
+                    build_envelope(
+                        MessageType.COMMAND_RESULT,
+                        node_id=node_id,
+                        connection_epoch=ep,
+                        request_id=create_env.request_id,
+                        payload=CommandResultPayload(
+                            ok=True,
+                            command_type=MessageType.CREATE_BROWSER,
+                            data={"generation": 1},
+                        ),
+                    )
+                )
+            )
+
+            # Receive STOP_BROWSER and ACK it; Hub's COMMAND_RESULT handler MUST NOT block on Node lock!
+            raw_stop = await asyncio.wait_for(ws.recv(), timeout=5.0)
+            stop_env, _ = decode_control_message(raw_stop)
+            assert stop_env.type == MessageType.STOP_BROWSER
+            await ws.send(
+                encode_control_message(
+                    build_envelope(
+                        MessageType.COMMAND_RESULT,
+                        node_id=node_id,
+                        connection_epoch=ep,
+                        request_id=stop_env.request_id,
+                        payload=CommandResultPayload(
+                            ok=True,
+                            command_type=MessageType.STOP_BROWSER,
+                            data={"profile_dir_deleted": True},
+                        ),
+                    )
+                )
+            )
+
+            # Must complete promptly (< 3s, never hanging for 10s STOP_BROWSER timeout)
+            st_val, lease_val, _, _, details = await asyncio.wait_for(alloc_task, timeout=3.0)
+            assert st_val == "retryable_full" and lease_val is None
+            assert details.get("reason") == "node_draining_during_create"
+
+            async with factory() as s_chk:
+                i_chk = await s_chk.get(BrowserInstance, created_inst_id)
+                p_chk = await s_chk.get(BrowserProfile, created_prof_id)
+                assert i_chk is not None
+                assert i_chk.state == InstanceState.STOPPED.value
+                assert i_chk.cleanup_pending is False
+                assert p_chk is not None
+                assert p_chk.status == ProfileStatus.DELETED.value
+    finally:
+        server.should_exit = True
+        await hub_task
+        async with factory() as s:
+            await _cleanup_all(s)
+        await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_round26_p1_restart_vs_snapshot_lock_order_and_offline_ephemeral_cleanup_guard() -> None:
+    """Round 26 P1-1 (restart vs snapshot lock order) & P2-1 (offline ephemeral profile stays DELETING)."""
+    from rbp_control.leases.service import scan_pending_cleanups
+    from rbp_control.nodes.service import (
+        create_enroll_token,
+        enroll_node,
+        reconcile_node_snapshot,
+    )
+
+    cfg = ControlSettings()
+    engine, factory = create_engine_and_factory(cfg.database_url)
+    now = datetime.now(UTC)
+    hub_stub = _OfflineHubStub(should_fail=False)
+    app = create_api_app(cfg, db_engine=engine, hub_client=hub_stub)
+    transport = httpx.ASGITransport(app=app)
+
+    try:
+        async with factory() as s:
+            await _cleanup_all(s)
+            adm = await create_principal(
+                s, name="r26-adm", principal_type=PrincipalType.USER, role=PrincipalRole.PLATFORM_ADMIN
+            )
+            _, tok_adm = await create_api_key(
+                s,
+                principal_id=adm.id,
+                pepper=cfg.auth.server_pepper,
+                scopes=sorted(ROLE_ALLOWED_SCOPES[PrincipalRole.PLATFORM_ADMIN]),
+            )
+            _, tok_enr = await create_enroll_token(
+                s, created_by=adm.id, pepper=cfg.auth.server_pepper, display_name="r26-node"
+            )
+            node, _, node_cred = await enroll_node(
+                s,
+                enroll_token=tok_enr,
+                requested_name="r26-node",
+                pepper=cfg.auth.server_pepper,
+                credential_ttl_days=30,
+                request_id="r26-enr",
+                now=now,
+            )
+            node.status = NodeState.ONLINE.value
+            node.protocol_version = "1.1"
+            node.reported_max_instances = 4
+            prof_rst = BrowserProfile(
+                id="prof-r26-rst",
+                name="prof-r26-rst",
+                mode=ProfileMode.PERSISTENT.value,
+                owner_id=adm.id,
+                home_node_id=node.id,
+            )
+            # Ephemeral profile (home_node_id=None) in DELETING with STOPPING instance
+            prof_eph = BrowserProfile(
+                id="prof-r26-eph",
+                name="prof-r26-eph",
+                mode=ProfileMode.EPHEMERAL.value,
+                status=ProfileStatus.DELETING.value,
+                owner_id=adm.id,
+                home_node_id=None,
+            )
+            s.add_all([prof_rst, prof_eph])
+            await s.flush()
+            inst_rst = BrowserInstance(
+                id="inst-r26-rst",
+                node_id=node.id,
+                profile_id=prof_rst.id,
+                generation=1,
+                state=InstanceState.READY.value,
+            )
+            inst_eph = BrowserInstance(
+                id="inst-r26-eph",
+                node_id=node.id,
+                profile_id=prof_eph.id,
+                generation=1,
+                state=InstanceState.STOPPING.value,
+                cleanup_pending=True,
+            )
+            s.add_all([inst_rst, inst_eph])
+            await s.commit()
+            node_id = node.id
+            node_ep = node.connection_epoch
+            cred_hash = hash_secret(cfg.auth.server_pepper, node_cred)
+
+        # 1) P1-1: Concurrent POST /instances/{id}/restart and reconcile_node_snapshot must NOT deadlock
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as api:
+            h_adm = {"Authorization": f"Bearer {tok_adm}"}
+            cur_inst_id = "inst-r26-rst"
+            for idx in range(3):
+                async with factory() as s:
+                    n_r = await s.get(Node, node_id)
+                    assert n_r is not None
+                    n_r.status = NodeState.ONLINE.value
+                    await s.commit()
+
+                async def _call_restart(iid: str = cur_inst_id) -> httpx.Response:
+                    return await api.post(f"/api/v1/instances/{iid}/restart", headers=h_adm)
+
+                async def _call_snap(i: int = idx) -> None:
+                    async with factory() as s_snap:
+                        await reconcile_node_snapshot(
+                            s_snap,
+                            node_id=node_id,
+                            snapshot=NodeSnapshotPayload(instances=[], active_tunnels=[]),
+                            request_id=f"r26-snap-{i}",
+                            expected_connection_epoch=node_ep,
+                            credential_hash=cred_hash,
+                            now=now,
+                        )
+                        await s_snap.commit()
+
+                resp_rst, _ = await asyncio.gather(_call_restart(), _call_snap())
+                # Never 500 DeadlockDetectedError
+                assert resp_rst.status_code == 200, resp_rst.text
+                cur_inst_id = resp_rst.json()["id"]
+
+        # 2) P2-1: Offline node -> scan_pending_cleanups MUST keep ephemeral profile DELETING (NOT DELETED)
+        async with factory() as s:
+            n_off = await s.get(Node, node_id)
+            i_eph = await s.get(BrowserInstance, "inst-r26-eph")
+            p_eph = await s.get(BrowserProfile, "prof-r26-eph")
+            assert n_off is not None and i_eph is not None and p_eph is not None
+            n_off.status = NodeState.OFFLINE.value
+            i_eph.state = InstanceState.STOPPING.value
+            i_eph.cleanup_pending = True
+            p_eph.status = ProfileStatus.DELETING.value
+            await s.commit()
+
+            cleaned_offline = await scan_pending_cleanups(s, hub_client=hub_stub, now=now)
+            assert cleaned_offline == 0
+            i_chk1 = await s.get(BrowserInstance, "inst-r26-eph", populate_existing=True)
+            p_chk1 = await s.get(BrowserProfile, "prof-r26-eph", populate_existing=True)
+            assert i_chk1 is not None and i_chk1.state == InstanceState.STOPPING.value
+            assert i_chk1.cleanup_pending is True
+            assert p_chk1 is not None and p_chk1.status == ProfileStatus.DELETING.value
+
+            # Once node comes back ONLINE and Worker confirms STOP_BROWSER, BOTH transition cleanly!
+            n_on = await s.get(Node, node_id, populate_existing=True)
+            assert n_on is not None
+            n_on.status = NodeState.ONLINE.value
+            await s.commit()
+
+            cleaned_online = await scan_pending_cleanups(s, hub_client=hub_stub, now=now)
+            assert cleaned_online == 1
+            i_chk2 = await s.get(BrowserInstance, "inst-r26-eph", populate_existing=True)
+            p_chk2 = await s.get(BrowserProfile, "prof-r26-eph", populate_existing=True)
+            assert i_chk2 is not None and i_chk2.state == InstanceState.STOPPED.value
+            assert i_chk2.cleanup_pending is False
+            assert p_chk2 is not None and p_chk2.status == ProfileStatus.DELETED.value
+    finally:
+        await transport.aclose()
+        async with factory() as s:
+            await _cleanup_all(s)
+        await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_round27_p2_restart_error_preserves_stopped_and_profile_dir_cleanup_retries() -> None:
+    """Round 27 P2-1: Restart error keeps STOPPED clean & scan_pending_cleanups retries DELETING profile."""
+    from rbp_control.leases.service import scan_pending_cleanups
+
+    cfg = ControlSettings()
+    engine, factory = create_engine_and_factory(cfg.database_url)
+    now = datetime.now(UTC)
+
+    class _TimeoutAfterStoppedHub(HubClient):
+        def __init__(self) -> None:
+            super().__init__(hub_base_url="http://127.0.0.1:9", internal_token="tok")
+
+        async def send_command(
+            self,
+            node_id: str,
+            *,
+            command_type: MessageType,
+            payload: Any,
+            request_id: str,
+            deadline_seconds: float = 15.0,
+        ) -> CommandResultPayload:
+            if command_type == MessageType.STOP_BROWSER:
+                # Worker reports STOPPED via INSTANCE_EVENT, but command reply times out
+                async with factory() as s_ev:
+                    inst_ev = await s_ev.get(BrowserInstance, "inst-r27-1")
+                    assert inst_ev is not None
+                    inst_ev.state = InstanceState.STOPPED.value
+                    inst_ev.stopped_at = now
+                    inst_ev.cleanup_pending = False
+                    await s_ev.commit()
+                raise AppError(ErrorCode.DEADLINE_EXCEEDED, "stop_browser_reply_lost")
+            return CommandResultPayload(ok=True, command_type=command_type, data={})
+
+    app = create_api_app(cfg, db_engine=engine, hub_client=_TimeoutAfterStoppedHub())
+    transport = httpx.ASGITransport(app=app)
+
+    try:
+        async with factory() as s:
+            await _cleanup_all(s)
+            adm = await create_principal(
+                s, name="r27-adm", principal_type=PrincipalType.USER, role=PrincipalRole.PLATFORM_ADMIN
+            )
+            _, tok_adm = await create_api_key(
+                s,
+                principal_id=adm.id,
+                pepper=cfg.auth.server_pepper,
+                scopes=sorted(ROLE_ALLOWED_SCOPES[PrincipalRole.PLATFORM_ADMIN]),
+            )
+            node = Node(
+                id="node-r27-1",
+                name="node-r27-1",
+                status=NodeState.ONLINE.value,
+                protocol_version="1.1",
+                reported_max_instances=4,
+            )
+            prof = BrowserProfile(
+                id="prof-r27-1",
+                name="prof-r27-1",
+                mode=ProfileMode.PERSISTENT.value,
+                owner_id=adm.id,
+                home_node_id=node.id,
+            )
+            s.add(node)
+            await s.flush()
+            s.add(prof)
+            await s.flush()
+            inst = BrowserInstance(
+                id="inst-r27-1",
+                node_id=node.id,
+                profile_id=prof.id,
+                generation=1,
+                state=InstanceState.READY.value,
+            )
+            s.add(inst)
+            await s.commit()
+
+        # 1) Restart times out after Worker already reported STOPPED -> cleanup_pending MUST stay False!
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as api:
+            r_rst = await api.post(
+                "/api/v1/instances/inst-r27-1/restart",
+                headers={"Authorization": f"Bearer {tok_adm}"},
+            )
+            assert r_rst.status_code == 504
+
+        async with factory() as s:
+            inst_after = await s.get(BrowserInstance, "inst-r27-1", populate_existing=True)
+            assert inst_after is not None
+            assert inst_after.state == InstanceState.STOPPED.value
+            assert inst_after.cleanup_pending is False
+
+            # 2) Even if a STOPPED instance had cleanup_pending=True, DELETING profile dir still retries
+            inst_after.cleanup_pending = True
+            prof_row = await s.get(BrowserProfile, "prof-r27-1", populate_existing=True)
+            assert prof_row is not None
+            prof_row.status = ProfileStatus.DELETING.value
+            await s.commit()
+
+            hub_ok = _OfflineHubStub(should_fail=False)
+            cleaned = await scan_pending_cleanups(s, hub_client=hub_ok, now=now)
+            assert cleaned == 1
+            assert any(
+                c["type"] == MessageType.STOP_BROWSER.value and c["payload"].delete_profile_dir is True
+                for c in hub_ok.calls
+            )
+            prof_done = await s.get(BrowserProfile, "prof-r27-1", populate_existing=True)
+            inst_done = await s.get(BrowserInstance, "inst-r27-1", populate_existing=True)
+            assert prof_done is not None and prof_done.status == ProfileStatus.DELETED.value
+            assert inst_done is not None and inst_done.cleanup_pending is False
+    finally:
+        await transport.aclose()
+        async with factory() as s:
+            await _cleanup_all(s)
+        await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_round28_p2_profile_dir_cleanup_passes_profile_id_and_deletes_dir_on_worker(
+    tmp_path: Path,
+) -> None:
+    """Round 28 P2-1: Cleanup passes profile_id so real Worker deletes dir even without instance row."""
+    import uuid
+
+    from rbp_control.auth.dependencies import AuthContext
+    from rbp_control.leases.service import scan_pending_cleanups
+    from rbp_control.profiles.service import delete_profile
+    from rbp_protocol import PROTOCOL_VERSION, StopBrowserPayload
+    from rbp_worker.config import WorkerSettings
+    from rbp_worker.instance_manager import InstanceManager
+    from rbp_worker.store import WorkerStore
+
+    cfg = ControlSettings()
+    engine, factory = create_engine_and_factory(cfg.database_url)
+    now = datetime.now(UTC)
+
+    worker_cfg = WorkerSettings(data_dir=tmp_path / "worker-data")
+    worker_cfg.ensure_directories()
+    worker_store = WorkerStore(worker_cfg.db_path)
+    worker_mgr = InstanceManager(worker_cfg, worker_store)
+
+    prof1_id = str(uuid.uuid4())
+    prof2_id = str(uuid.uuid4())
+    inst1_id = str(uuid.uuid4())
+    inst2_id = str(uuid.uuid4())
+
+    prof1_dir = worker_cfg.profiles_dir / prof1_id
+    prof1_dir.mkdir(parents=True, exist_ok=True)
+    (prof1_dir / "Preferences").write_text("{}", encoding="utf-8")
+
+    prof2_dir = worker_cfg.profiles_dir / prof2_id
+    prof2_dir.mkdir(parents=True, exist_ok=True)
+    (prof2_dir / "Preferences").write_text("{}", encoding="utf-8")
+
+    sent_payloads: list[StopBrowserPayload] = []
+
+    class _RealWorkerStopHub(HubClient):
+        def __init__(self) -> None:
+            super().__init__(hub_base_url="http://127.0.0.1:9", internal_token="tok")
+
+        async def send_command(
+            self,
+            node_id: str,
+            *,
+            command_type: MessageType,
+            payload: Any,
+            request_id: str,
+            deadline_seconds: float = 15.0,
+        ) -> CommandResultPayload:
+            if command_type == MessageType.STOP_BROWSER:
+                assert isinstance(payload, StopBrowserPayload)
+                sent_payloads.append(payload)
+                await worker_mgr.stop_instance(
+                    payload.instance_id,
+                    profile_id=payload.profile_id,
+                    generation=payload.generation,
+                    reason=payload.reason,
+                    delete_profile_dir=payload.delete_profile_dir,
+                )
+                return CommandResultPayload(
+                    ok=True,
+                    command_type=command_type,
+                    data={
+                        "instance_id": payload.instance_id,
+                        "state": InstanceState.STOPPED.value,
+                        "profile_dir_deleted": bool(payload.delete_profile_dir),
+                    },
+                )
+            return CommandResultPayload(ok=True, command_type=command_type, data={})
+
+    worker_hub = _RealWorkerStopHub()
+
+    try:
+        async with factory() as s:
+            await _cleanup_all(s)
+            adm = await create_principal(
+                s, name="r28-adm", principal_type=PrincipalType.USER, role=PrincipalRole.PLATFORM_ADMIN
+            )
+            node = Node(
+                id="node-r28-1",
+                name="node-r28-1",
+                status=NodeState.ONLINE.value,
+                protocol_version=PROTOCOL_VERSION,
+                reported_max_instances=4,
+            )
+            prof1 = BrowserProfile(
+                id=prof1_id,
+                name="prof-r28-scan",
+                mode=ProfileMode.PERSISTENT.value,
+                status=ProfileStatus.DELETING.value,
+                owner_id=adm.id,
+                home_node_id=node.id,
+            )
+            prof2 = BrowserProfile(
+                id=prof2_id,
+                name="prof-r28-del",
+                mode=ProfileMode.PERSISTENT.value,
+                status=ProfileStatus.ACTIVE.value,
+                owner_id=adm.id,
+                home_node_id=node.id,
+            )
+            s.add(node)
+            await s.flush()
+            s.add(prof1)
+            s.add(prof2)
+            await s.flush()
+            s.add(
+                BrowserInstance(
+                    id=inst1_id,
+                    node_id=node.id,
+                    profile_id=prof1.id,
+                    generation=1,
+                    state=InstanceState.STOPPED.value,
+                )
+            )
+            s.add(
+                BrowserInstance(
+                    id=inst2_id,
+                    node_id=node.id,
+                    profile_id=prof2.id,
+                    generation=1,
+                    state=InstanceState.STOPPED.value,
+                )
+            )
+            await s.commit()
+
+            # 1) Cleanup scan sends explicit profile_id -> real Worker deletes profiles/<prof1_id>
+            cleaned = await scan_pending_cleanups(s, hub_client=worker_hub, now=now)
+            assert cleaned == 1
+            assert not prof1_dir.exists()
+            p1_done = await s.get(BrowserProfile, prof1.id, populate_existing=True)
+            assert p1_done is not None and p1_done.status == ProfileStatus.DELETED.value
+
+            # 2) Direct delete_profile also sends explicit profile_id -> deletes profiles/<prof2_id>
+            adm_ctx = AuthContext(
+                principal=adm,
+                role=PrincipalRole.PLATFORM_ADMIN,
+                effective_scopes=ROLE_ALLOWED_SCOPES[PrincipalRole.PLATFORM_ADMIN],
+                auth_method="api_key",
+            )
+            deleted = await delete_profile(
+                s,
+                adm_ctx,
+                profile_id=prof2.id,
+                confirm=prof2.id,
+                hub_client=worker_hub,
+                request_id="req-r28-del",
+            )
+            assert deleted.status == ProfileStatus.DELETED.value
+            assert not prof2_dir.exists()
+            assert [p.profile_id for p in sent_payloads] == [prof1_id, prof2_id]
+            assert all(p.delete_profile_dir is True for p in sent_payloads)
+    finally:
+        worker_store.close()
+        async with factory() as s:
+            await _cleanup_all(s)
+        await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_round29_p2_legacy_1_0_worker_compat_cleanup_and_unconfirmed_keeps_deleting(
+    tmp_path: Path,
+) -> None:
+    """Round 29 P2-1: Legacy 1.0 Worker cleanup targets profile_id & unconfirmed replies stay DELETING."""
+    import uuid
+
+    from rbp_control.leases.service import scan_pending_cleanups
+    from rbp_protocol import StopBrowserPayload
+    from rbp_worker.config import WorkerSettings
+    from rbp_worker.instance_manager import InstanceManager
+    from rbp_worker.store import WorkerStore
+
+    cfg = ControlSettings()
+    engine, factory = create_engine_and_factory(cfg.database_url)
+    now = datetime.now(UTC)
+
+    worker_cfg = WorkerSettings(data_dir=tmp_path / "worker-legacy")
+    worker_cfg.ensure_directories()
+    worker_store = WorkerStore(worker_cfg.db_path)
+    worker_mgr = InstanceManager(worker_cfg, worker_store)
+
+    prof1_id = str(uuid.uuid4())
+    prof2_id = str(uuid.uuid4())
+    prof3_id = str(uuid.uuid4())
+    inst1_id = str(uuid.uuid4())
+    inst2_id = str(uuid.uuid4())
+    inst3_id = str(uuid.uuid4())
+
+    for pid in (prof1_id, prof2_id, prof3_id):
+        pdir = worker_cfg.profiles_dir / pid
+        pdir.mkdir(parents=True, exist_ok=True)
+        (pdir / "Preferences").write_text("{}", encoding="utf-8")
+
+    fail_compat_dir = {"enabled": False}
+    legacy_calls: list[StopBrowserPayload] = []
+
+    class _Legacy10WorkerHub(HubClient):
+        """Simulates commit 5e8a212 Worker: ignores profile_id, returns no profile_dir_deleted."""
+
+        def __init__(self) -> None:
+            super().__init__(hub_base_url="http://127.0.0.1:9", internal_token="tok")
+
+        async def send_command(
+            self,
+            node_id: str,
+            *,
+            command_type: MessageType,
+            payload: Any,
+            request_id: str,
+            deadline_seconds: float = 15.0,
+        ) -> CommandResultPayload:
+            if command_type == MessageType.STOP_BROWSER:
+                assert isinstance(payload, StopBrowserPayload)
+                legacy_calls.append(payload)
+                if fail_compat_dir["enabled"] and payload.instance_id == prof2_id:
+                    raise AppError(ErrorCode.INTERNAL, "dir_locked_retry_later")
+                # Legacy 1.0 Worker ignores payload.profile_id (passes profile_id=None)
+                await worker_mgr.stop_instance(
+                    payload.instance_id,
+                    profile_id=None,
+                    generation=payload.generation,
+                    reason=payload.reason,
+                    delete_profile_dir=payload.delete_profile_dir,
+                )
+                return CommandResultPayload(
+                    ok=True,
+                    command_type=command_type,
+                    data={"instance_id": payload.instance_id, "state": InstanceState.STOPPED.value},
+                )
+            return CommandResultPayload(ok=True, command_type=command_type, data={})
+
+    class _Unconfirmed11WorkerHub(HubClient):
+        """Simulates a 1.1 Worker reply that omits profile_dir_deleted confirmation."""
+
+        def __init__(self) -> None:
+            super().__init__(hub_base_url="http://127.0.0.1:9", internal_token="tok")
+
+        async def send_command(
+            self,
+            node_id: str,
+            *,
+            command_type: MessageType,
+            payload: Any,
+            request_id: str,
+            deadline_seconds: float = 15.0,
+        ) -> CommandResultPayload:
+            return CommandResultPayload(
+                ok=True,
+                command_type=command_type,
+                data={"instance_id": payload.instance_id, "state": InstanceState.STOPPED.value},
+            )
+
+    try:
+        async with factory() as s:
+            await _cleanup_all(s)
+            adm = await create_principal(
+                s, name="r29-adm", principal_type=PrincipalType.USER, role=PrincipalRole.PLATFORM_ADMIN
+            )
+            legacy_node = Node(
+                id="node-r29-legacy",
+                name="node-r29-legacy",
+                status=NodeState.ONLINE.value,
+                protocol_version="1.0",
+                reported_max_instances=4,
+            )
+            v11_node = Node(
+                id="node-r29-v11",
+                name="node-r29-v11",
+                status=NodeState.ONLINE.value,
+                protocol_version="1.1",
+                reported_max_instances=4,
+            )
+            s.add(legacy_node)
+            s.add(v11_node)
+            await s.flush()
+
+            # 1) Legacy 1.0 Worker + DELETING profile with STOPPED historical instance missing on Worker
+            p1 = BrowserProfile(
+                id=prof1_id,
+                name="r29-legacy-prof1",
+                mode=ProfileMode.PERSISTENT.value,
+                status=ProfileStatus.DELETING.value,
+                owner_id=adm.id,
+                home_node_id=legacy_node.id,
+            )
+            # 2) Legacy 1.0 Worker + STOPPING ephemeral instance (instance_id != profile_id) missing on Worker
+            p2 = BrowserProfile(
+                id=prof2_id,
+                name="r29-legacy-eph2",
+                mode=ProfileMode.EPHEMERAL.value,
+                status=ProfileStatus.DELETING.value,
+                owner_id=adm.id,
+                home_node_id=None,
+            )
+            s.add(p1)
+            s.add(p2)
+            await s.flush()
+            s.add(
+                BrowserInstance(
+                    id=inst1_id,
+                    node_id=legacy_node.id,
+                    profile_id=prof1_id,
+                    generation=1,
+                    state=InstanceState.STOPPED.value,
+                )
+            )
+            s.add(
+                BrowserInstance(
+                    id=inst2_id,
+                    node_id=legacy_node.id,
+                    profile_id=prof2_id,
+                    generation=1,
+                    state=InstanceState.STOPPING.value,
+                    cleanup_pending=True,
+                )
+            )
+            await s.commit()
+
+            # Scan 1 (Round 30 P1): Legacy 1.0 Worker MUST NOT receive unsafe delete_profile_dir=True
+            # or instance_id=profile_id; inst2 stops with delete_profile_dir=False, and BOTH p1 & p2
+            # stay DELETING with their directories untouched until the Worker upgrades to >= 1.1!
+            legacy_hub = _Legacy10WorkerHub()
+            await scan_pending_cleanups(s, hub_client=legacy_hub, now=now)
+
+            p1_after = await s.get(BrowserProfile, prof1_id, populate_existing=True)
+            p2_after = await s.get(BrowserProfile, prof2_id, populate_existing=True)
+            i2_after = await s.get(BrowserInstance, inst2_id, populate_existing=True)
+            assert p1_after is not None and p1_after.status == ProfileStatus.DELETING.value
+            assert (worker_cfg.profiles_dir / prof1_id).exists()
+            assert i2_after is not None and i2_after.state == InstanceState.STOPPED.value
+            assert p2_after is not None and p2_after.status == ProfileStatus.DELETING.value
+            assert (worker_cfg.profiles_dir / prof2_id).exists()
+            assert all(c.delete_profile_dir is False for c in legacy_calls)
+            assert all(c.instance_id != prof1_id for c in legacy_calls)
+
+            # Once legacy_node upgrades to protocol 1.1 and confirms profile_dir_deleted=True,
+            # BOTH p1 & p2 are safely deleted on Worker (with lock check) and marked DELETED!
+            n_upg = await s.get(Node, legacy_node.id, populate_existing=True)
+            assert n_upg is not None
+            n_upg.protocol_version = "1.1"
+            await s.commit()
+
+            class _Upgraded11WorkerHub(HubClient):
+                def __init__(self) -> None:
+                    super().__init__(hub_base_url="http://127.0.0.1:9", internal_token="tok")
+
+                async def send_command(
+                    self,
+                    node_id: str,
+                    *,
+                    command_type: MessageType,
+                    payload: Any,
+                    request_id: str,
+                    deadline_seconds: float = 15.0,
+                ) -> CommandResultPayload:
+                    if command_type == MessageType.STOP_BROWSER:
+                        assert isinstance(payload, StopBrowserPayload)
+                        await worker_mgr.stop_instance(
+                            payload.instance_id,
+                            profile_id=payload.profile_id,
+                            generation=payload.generation,
+                            reason=payload.reason,
+                            delete_profile_dir=payload.delete_profile_dir,
+                        )
+                        return CommandResultPayload(
+                            ok=True,
+                            command_type=command_type,
+                            data={
+                                "instance_id": payload.instance_id,
+                                "state": InstanceState.STOPPED.value,
+                                "profile_dir_deleted": bool(payload.delete_profile_dir),
+                            },
+                        )
+                    return CommandResultPayload(ok=True, command_type=command_type, data={})
+
+            cleaned_upg = await scan_pending_cleanups(
+                s, hub_client=_Upgraded11WorkerHub(), now=now
+            )
+            assert cleaned_upg == 2
+            p1_done = await s.get(BrowserProfile, prof1_id, populate_existing=True)
+            p2_done = await s.get(BrowserProfile, prof2_id, populate_existing=True)
+            assert p1_done is not None and p1_done.status == ProfileStatus.DELETED.value
+            assert p2_done is not None and p2_done.status == ProfileStatus.DELETED.value
+            assert not (worker_cfg.profiles_dir / prof1_id).exists()
+            assert not (worker_cfg.profiles_dir / prof2_id).exists()
+
+            # 3) >=1.1 Worker returning ok=True WITHOUT profile_dir_deleted=True MUST keep DELETING!
+            p3 = BrowserProfile(
+                id=prof3_id,
+                name="r29-v11-unconfirmed",
+                mode=ProfileMode.PERSISTENT.value,
+                status=ProfileStatus.DELETING.value,
+                owner_id=adm.id,
+                home_node_id=v11_node.id,
+            )
+            s.add(p3)
+            await s.flush()
+            s.add(
+                BrowserInstance(
+                    id=inst3_id,
+                    node_id=v11_node.id,
+                    profile_id=prof3_id,
+                    generation=1,
+                    state=InstanceState.STOPPED.value,
+                )
+            )
+            await s.commit()
+
+            cleaned3 = await scan_pending_cleanups(
+                s, hub_client=_Unconfirmed11WorkerHub(), now=now
+            )
+            assert cleaned3 == 0
+            p3_after = await s.get(BrowserProfile, prof3_id, populate_existing=True)
+            assert p3_after is not None and p3_after.status == ProfileStatus.DELETING.value
+            assert (worker_cfg.profiles_dir / prof3_id).exists()
+    finally:
+        worker_store.close()
+        async with factory() as s:
+            await _cleanup_all(s)
+        await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_round30_p1_p2_cancel_create_on_legacy_1_0_worker_keeps_deleting(
+    tmp_path: Path,
+) -> None:
+    """Round 30 P2-1: Mid-flight cancelled CREATE_BROWSER on 1.0 Worker stops inst & keeps DELETING."""
+    from rbp_control.scheduling.service import _attempt_allocate_once
+    from rbp_protocol import StopBrowserPayload
+
+    cfg = ControlSettings()
+    engine, factory = create_engine_and_factory(cfg.database_url)
+    now = datetime.now(UTC)
+
+    created_ids: dict[str, str] = {}
+    stop_payloads: list[StopBrowserPayload] = []
+
+    class _DrainLegacy10Hub(HubClient):
+        def __init__(self) -> None:
+            super().__init__(hub_base_url="http://127.0.0.1:9", internal_token="tok")
+
+        async def send_command(
+            self,
+            node_id: str,
+            *,
+            command_type: MessageType,
+            payload: Any,
+            request_id: str,
+            deadline_seconds: float = 15.0,
+        ) -> CommandResultPayload:
+            if command_type == MessageType.CREATE_BROWSER:
+                created_ids["instance_id"] = payload.instance_id
+                created_ids["profile_id"] = payload.profile_id
+                # Flip node draining mid-flight so allocator cancels the newly created ephemeral
+                async with factory() as s_d:
+                    nd = await s_d.get(Node, node_id)
+                    assert nd is not None
+                    nd.draining = True
+                    await s_d.commit()
+                return CommandResultPayload(
+                    ok=True, command_type=command_type, data={"generation": 1}
+                )
+            if command_type == MessageType.STOP_BROWSER:
+                assert isinstance(payload, StopBrowserPayload)
+                stop_payloads.append(payload)
+                # Legacy 1.0 Worker returns ok=True WITHOUT profile_dir_deleted confirmation
+                return CommandResultPayload(
+                    ok=True,
+                    command_type=command_type,
+                    data={"instance_id": payload.instance_id, "state": InstanceState.STOPPED.value},
+                )
+            return CommandResultPayload(ok=True, command_type=command_type, data={})
+
+    try:
+        async with factory() as s:
+            await _cleanup_all(s)
+            adm = await create_principal(
+                s, name="r30-adm", principal_type=PrincipalType.USER, role=PrincipalRole.PLATFORM_ADMIN
+            )
+            node = Node(
+                id="node-r30-10",
+                name="node-r30-10",
+                status=NodeState.ONLINE.value,
+                protocol_version="1.0",
+                reported_max_instances=4,
+                memory_available_mb=8192,
+                cpu_percent=10.0,
+            )
+            s.add(node)
+            await s.commit()
+
+            st_val, lease_val, _, _, details = await _attempt_allocate_once(
+                s,
+                principal_id=adm.id,
+                profile_id=None,
+                project_id=None,
+                reuse=False,
+                required_tags=[],
+                settings=cfg,
+                hub_client=_DrainLegacy10Hub(),
+                request_id="r30-drain-10",
+                now=now,
+            )
+            assert st_val == "retryable_full" and lease_val is None
+            assert details.get("reason") == "node_draining_during_create"
+            assert len(stop_payloads) == 1
+            assert stop_payloads[0].delete_profile_dir is False
+
+            inst_chk = await s.get(
+                BrowserInstance, created_ids["instance_id"], populate_existing=True
+            )
+            prof_chk = await s.get(
+                BrowserProfile, created_ids["profile_id"], populate_existing=True
+            )
+            assert inst_chk is not None and inst_chk.state == InstanceState.STOPPED.value
+            assert inst_chk.cleanup_pending is False
+            # Profile MUST remain DELETING (NOT DELETED!) because 1.0 Worker cannot confirm dir delete
+            assert prof_chk is not None and prof_chk.status == ProfileStatus.DELETING.value
     finally:
         async with factory() as s:
             await _cleanup_all(s)

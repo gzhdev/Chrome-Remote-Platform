@@ -21,5 +21,5 @@ else
     --format=custom --no-owner --no-acl -f "$DUMP_FILE"
 fi
 
-sha256sum "$DUMP_FILE" > "${DUMP_FILE}.sha256"
+(cd "$(dirname "$DUMP_FILE")" && sha256sum "$(basename "$DUMP_FILE")" > "$(basename "$DUMP_FILE").sha256")
 echo "Backup created: $DUMP_FILE"

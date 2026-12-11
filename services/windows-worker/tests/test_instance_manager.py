@@ -171,16 +171,18 @@ async def test_atomic_capacity_soft_limits_session0_and_state_machine(tmp_path: 
     )
     settings.ensure_directories()
     store = WorkerStore(settings.db_path)
-    port_counter = [30000]
+    def _unused_port() -> int:
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+            s.bind(("127.0.0.1", 0))
+            return int(s.getsockname()[1])
 
     async def fake_launcher(**_kwargs: Any) -> LaunchedChrome:
         await asyncio.sleep(0.05)
-        port_counter[0] += 1
         return LaunchedChrome(
             pid=999999,
             create_time=1000.0,
             exe_path=str(settings.chrome_path),
-            cdp_port=port_counter[0],
+            cdp_port=_unused_port(),
             browser_ws_path="/devtools/browser/fake",
             job=Win32JobObject(),
         )
@@ -6523,4 +6525,186 @@ async def test_r20_first_stop_main_exit_before_enum_without_job_marks_tree_unver
         if parent_proc.poll() is None:
             parent_proc.kill()
             parent_proc.wait(timeout=3)
+        store.close()
+
+
+
+def test_r21_png_dimensions_and_periodic_log_cleanup_skips_active(tmp_path: Path) -> None:
+    """Round 21 P2-6 & P2-13: PNG actual pixel dims from IHDR; log cleanup skips active logs."""
+    import struct
+
+    from rbp_worker.chrome import _parse_png_dimensions
+    from rbp_worker.logging_setup import cleanup_old_logs
+
+    # P2-6: Build a minimal PNG header with actual pixel dimensions 1440x900
+    ihdr_png = b"\x89PNG\r\n\x1a\n" + struct.pack(">I", 13) + b"IHDR" + struct.pack(">II", 1440, 900)
+    assert _parse_png_dimensions(ihdr_png) == (1440, 900)
+    assert _parse_png_dimensions(b"not-a-png") is None
+
+    # P2-13: cleanup_old_logs removes expired closed logs but skips worker.log & active instance logs
+    logs_dir = tmp_path / "logs"
+    logs_dir.mkdir(parents=True)
+    old_ts = (datetime.now(UTC) - timedelta(days=20)).timestamp()
+    worker_log = logs_dir / "worker.log"
+    active_inst_log = logs_dir / "chrome-active.log"
+    stale_inst_log = logs_dir / "chrome-stale.log"
+    for p in (worker_log, active_inst_log, stale_inst_log):
+        p.write_text("log", encoding="utf-8")
+        os.utime(p, (old_ts, old_ts))
+
+    removed = cleanup_old_logs(logs_dir, retention_days=14, exclude_paths=[active_inst_log])
+    assert removed == 1
+    assert worker_log.exists()
+    assert active_inst_log.exists()
+    assert not stale_inst_log.exists()
+
+
+@pytest.mark.asyncio
+async def test_round29_p1_stop_does_not_delete_locked_profile_and_serializes_with_create(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Round 29 P1: Stale STOP_BROWSER never deletes an active profile dir & serializes with create."""
+    cfg = WorkerSettings(data_dir=tmp_path / "worker-r29")
+    cfg.ensure_directories()
+    store = WorkerStore(cfg.db_path)
+
+    def _seed_profile_dir(u_dir: Path) -> None:
+        u_dir.mkdir(parents=True, exist_ok=True)
+        (u_dir / "Preferences").write_text('{"live": true}', encoding="utf-8")
+
+    async def _fake_launch(**kwargs: Any) -> LaunchedChrome:
+        u_dir = Path(kwargs["user_data_dir"])
+        await asyncio.to_thread(_seed_profile_dir, u_dir)
+        return LaunchedChrome(
+            pid=os.getpid(),
+            create_time=psutil.Process(os.getpid()).create_time(),
+            exe_path=str(cfg.chrome_path),
+            cdp_port=59999,
+            browser_ws_path="/devtools/browser/fake",
+            job=None,  # type: ignore[arg-type]
+        )
+
+    async def _fake_version(_port: int, _ws_path: str, **_kw: Any) -> dict[str, Any]:
+        return {"webSocketDebuggerUrl": "ws://127.0.0.1:59999/devtools/browser/fake"}
+
+    mgr = InstanceManager(
+        cfg,
+        store,
+        resource_sampler=_healthy_resources,
+        session_detector=lambda: (1, "testuser", True),
+        launcher=_fake_launch,
+        cdp_version_fn=_fake_version,
+    )
+
+    try:
+        prof_id = _uid()
+        active_inst_id = _uid()
+        stale_missing_id = _uid()
+        stale_stopped_id = _uid()
+
+        # 1) Active READY instance owns profile_lock for prof_id
+        row = await mgr.create_instance(
+            instance_id=active_inst_id,
+            profile_id=prof_id,
+            profile_mode=ProfileMode.PERSISTENT,
+        )
+        assert row.state == InstanceState.READY.value
+        prof_dir = cfg.profiles_dir / prof_id
+        assert (prof_dir / "Preferences").exists()
+
+        # 2) Stale STOP_BROWSER with missing instance_id + matching profile_id MUST fail PROFILE_IN_USE
+        with pytest.raises(InstanceError) as exc_missing:
+            await mgr.stop_instance(
+                stale_missing_id,
+                profile_id=prof_id,
+                delete_profile_dir=True,
+            )
+        assert exc_missing.value.code == ErrorCode.PROFILE_IN_USE
+        assert (prof_dir / "Preferences").exists()
+        cur = store.get_instance(active_inst_id)
+        assert cur is not None and cur.state == InstanceState.READY.value
+
+        # 3) Stale STOP_BROWSER for a historical STOPPED instance MUST also refuse while active owns lock
+        now_iso = datetime.now(UTC).isoformat()
+        store.upsert_instance(
+            InstanceRow(
+                instance_id=stale_stopped_id,
+                profile_id=prof_id,
+                profile_mode=ProfileMode.PERSISTENT.value,
+                state=InstanceState.STOPPED.value,
+                generation=1,
+                fenced_epoch=0,
+                lease_epoch=0,
+                pid=None,
+                process_create_time=None,
+                exe_path=str(cfg.chrome_path),
+                user_data_dir=str(prof_dir),
+                downloads_dir=str(cfg.downloads_dir / stale_stopped_id),
+                cdp_port=None,
+                browser_ws_path=None,
+                log_path=str(cfg.logs_dir / f"chrome-{stale_stopped_id}.log"),
+                last_error=None,
+                last_exit_code=0,
+                created_at=now_iso,
+                updated_at=now_iso,
+                stopped_at=now_iso,
+            )
+        )
+        with pytest.raises(InstanceError) as exc_stopped:
+            await mgr.stop_instance(
+                stale_stopped_id,
+                profile_id=prof_id,
+                delete_profile_dir=True,
+            )
+        assert exc_stopped.value.code == ErrorCode.PROFILE_IN_USE
+        assert (prof_dir / "Preferences").exists()
+
+        # 4) Concurrent dir deletion and create_instance on the same profile must serialize cleanly
+        prof2_id = _uid()
+        prof2_dir = cfg.profiles_dir / prof2_id
+        prof2_dir.mkdir(parents=True, exist_ok=True)
+        (prof2_dir / "old.txt").write_text("stale", encoding="utf-8")
+
+        delete_entered = asyncio.Event()
+        allow_delete_finish = asyncio.Event()
+        orig_delete = mgr._delete_dir_strict
+        events: list[str] = []
+
+        async def _gated_delete(path: Path) -> None:
+            events.append("delete_start")
+            delete_entered.set()
+            await allow_delete_finish.wait()
+            await orig_delete(path)
+            events.append("delete_done")
+
+        async def _recording_launch(**kwargs: Any) -> LaunchedChrome:
+            events.append("create_launch")
+            return await _fake_launch(**kwargs)
+
+        monkeypatch.setattr(mgr, "_delete_dir_strict", _gated_delete)
+        monkeypatch.setattr(mgr, "_launcher", _recording_launch)
+
+        del_task = asyncio.create_task(
+            mgr.stop_instance(_uid(), profile_id=prof2_id, delete_profile_dir=True)
+        )
+        await delete_entered.wait()
+        create_task = asyncio.create_task(
+            mgr.create_instance(
+                instance_id=_uid(),
+                profile_id=prof2_id,
+                profile_mode=ProfileMode.PERSISTENT,
+            )
+        )
+        await asyncio.sleep(0.05)
+        # create_instance must wait for profile dir deletion to finish before launching!
+        assert events == ["delete_start"]
+        allow_delete_finish.set()
+        await del_task
+        created = await create_task
+        assert created.state == InstanceState.READY.value
+        assert events == ["delete_start", "delete_done", "create_launch"]
+        assert not (prof2_dir / "old.txt").exists()
+        assert (prof2_dir / "Preferences").exists()
+    finally:
         store.close()
